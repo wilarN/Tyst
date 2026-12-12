@@ -31,7 +31,8 @@ Tyst encrypts text **before it leaves your system** using your clipboard.
 
 * Copy plaintext → gets encrypted
 * Copy encrypted text → gets decrypted
-* First contact → automatic key exchange
+* First contact → send your public key, Tyst asks before adding anyone
+* No contact selected → your text is left as it is, with a warning that it is not encrypted
 * Everything happens locally
 
 ---
@@ -48,7 +49,7 @@ Tyst makes sure what you send is **not readable plaintext**, even if the platfor
 
 * Clipboard-based encryption/decryption
 * Zero interaction workflow
-* Automatic peer discovery
+* Asks before trusting a new key
 * Persistent identity (DPAPI)
 * Fingerprint-based peer recognition
 * Real-time overlay for decrypted text
@@ -77,6 +78,8 @@ Click `Screen: off` in the Tyst window to turn it on. Tyst then finds encrypted 
 Drag over a label to select text, or double-click to select all of it, then press `Ctrl+C`. It is copied as plain text. `Esc` cancels.
 
 The `Box` slider sets how solid the box around the text is. The text itself always has a solid background.
+
+If you copy text while no contact is selected, Tyst asks whether to encrypt to the person whose messages are on screen.
 
 It needs the app to expose its text to Windows and to show the whole message. Where that doesn't work, copy the message instead.
 
@@ -112,7 +115,7 @@ Get-FileHash .\Tyst.exe -Algorithm SHA256
 ## Files
 
 * `identity.bin` → encrypted keypair
-* `peers.bin` → known peers
+* `peers.bin` → known peers and the selected contact (encrypted)
 * `settings.txt` → box opacity
 
 Do not share your `identity.bin`.
@@ -122,7 +125,7 @@ Do not share your `identity.bin`.
 ## ⚠️ Security
 
 * Encryption: libsodium (`crypto_box`)
-* Key exchange: automatic (unauthenticated)
+* Key exchange: you accept each key (unauthenticated unless you compare codes)
 
 This means:
 

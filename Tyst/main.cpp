@@ -80,6 +80,14 @@ std::string active_peer_key;
 const UINT WM_TYST_NEW_PEER = WM_APP + 1;
 std::string pending_peer_key;
 
+// Text copied with no contact selected, waiting for the user to accept the person on screen
+const UINT WM_TYST_SUGGEST_PEER = WM_APP + 3;
+std::string suggested_peer_key;
+std::string suggested_text;
+HWND suggested_app = nullptr;
+bool suggested_others = false;  // more than one person was on screen
+std::string declined_peer_key;  // don't ask about the same person on every copy
+
 // Overlay state
 
 DWORD copy_feedback_time = 0;
@@ -144,6 +152,7 @@ struct ScreenText {
     bool opened = false;
     bool unknown = false; // from someone who is not a contact
     std::wstring text;
+    std::vector<std::string> peers; // who the messages are from or to
 };
 
 const size_t MAX_SCREEN_TEXTS = 200;
@@ -478,6 +487,9 @@ void save_peers() {
         raw.insert(raw.end(), ptr, ptr + len * sizeof(wchar_t));
     }
 
+    // selected contact, older versions ignore this
+    raw.insert(raw.end(), active_peer_key.begin(), active_peer_key.end());
+
     DATA_BLOB input{};
     input.pbData = raw.data();
     input.cbData = (DWORD)raw.size();
@@ -591,6 +603,17 @@ void load_peers() {
         known_peers[peer.pubkey] = peer;
     }
 
+    // continue with the contact that was selected last time
+    if (offset + crypto_box_PUBLICKEYBYTES <= output.cbData) {
+        std::string key((char*)output.pbData + offset, crypto_box_PUBLICKEYBYTES);
+
+        if (known_peers.count(key)) {
+            current_target.assign(key.begin(), key.end());
+            has_target = true;
+            active_peer_key = key;
+        }
+    }
+
     LocalFree(output.pbData);
 }
 
@@ -676,9 +699,14 @@ std::string get_current_target_key() {
 
 // The only place that changes who we encrypt to, so the UI can't disagree with it
 void set_active_peer(const std::string& key) {
+    bool changed = key != active_peer_key;
+
     current_target.assign(key.begin(), key.end());
     has_target = true;
     active_peer_key = key;
+    declined_peer_key.clear();
+
+    if (changed) save_peers(); // remembered for the next start
 
     InvalidateRect(main_hwnd, NULL, TRUE);
 }
@@ -703,7 +731,7 @@ std::string own_message_label(const std::string& key) {
 // Ask about an unknown key. Posted, so the prompt opens after clipboard handling is done.
 // One prompt at a time; copying the key or message again asks again.
 void request_new_peer(const std::string& key) {
-    if (!pending_peer_key.empty()) return;
+    if (!pending_peer_key.empty() || !suggested_peer_key.empty()) return;
 
     pending_peer_key = key;
     if (!PostMessage(main_hwnd, WM_TYST_NEW_PEER, 0, 0))
@@ -742,15 +770,7 @@ std::wstring fingerprint_from_key(const unsigned char* key) {
 // Encrypt plaintext --> base64 packet
 std::string encrypt_message(const std::string& text) {
 
-    // No target --> send identity only
-    if (!has_target) {
-        std::vector<unsigned char> key(
-            MY_PUBLIC_KEY,
-            MY_PUBLIC_KEY + crypto_box_PUBLICKEYBYTES
-        );
-
-        return PREFIX + base64_encode(key);
-    }
+    if (!has_target) return "";
 
     const unsigned char* receiver_pub = current_target.data();
 
@@ -1353,6 +1373,7 @@ const int LABEL_RADIUS = 9;
 // second while scrolling, so a glide takes nearly that long to look like one movement.
 const double LABEL_GLIDE = 8.0;
 const UINT_PTR LABEL_TIMER_ID = 3;
+const UINT_PTR LABEL_SCROLL_TIMER_ID = 4;
 
 bool labels_gliding = false;
 ULONGLONG label_step_time = 0; // microseconds
@@ -1361,7 +1382,8 @@ std::vector<HWND> label_windows;            // reused between updates
 std::map<HWND, ScreenLabel> screen_labels;  // what each visible label shows
 
 // Replaces every block we can open with its text. False if there are none.
-bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, bool& unknown) {
+bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, bool& unknown,
+    std::vector<std::string>* peers = nullptr) {
     static const char* BLOCK_CHARS =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -1400,6 +1422,7 @@ bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, bool& unk
 
             result += opened.text;
             opened_any = true;
+            if (peers) peers->push_back(opened.peer);
         }
         else {
             result += block;
@@ -1420,7 +1443,7 @@ const ScreenText& get_screen_text(const std::wstring& text) {
     if (screen_texts.size() >= MAX_SCREEN_TEXTS) screen_texts.clear();
 
     ScreenText& entry = screen_texts[text];
-    entry.opened = decrypt_screen_text(text, entry.text, entry.unknown);
+    entry.opened = decrypt_screen_text(text, entry.text, entry.unknown, &entry.peers);
     return entry;
 }
 
@@ -1779,7 +1802,21 @@ void copy_label_selection() {
     set_clipboard_text(it->second.text.substr(from, to - from));
 }
 
-// Labels cover the app, so pass scrolling on to whatever is underneath
+void set_labels_click_through(bool through) {
+    for (HWND hwnd : label_windows) {
+        LONG_PTR style = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+        LONG_PTR wanted = through ? style | WS_EX_TRANSPARENT : style & ~(LONG_PTR)WS_EX_TRANSPARENT;
+        if (wanted == style) continue;
+
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, wanted);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, // makes the new style count right away
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+// Labels cover the app, so pass scrolling on to whatever is underneath. Browsers ignore it
+// while a label is in the way, so labels let the mouse through for a moment. The rest of the
+// scroll then goes straight to the app.
 void forward_scroll(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto it = screen_labels.find(hwnd);
     if (it == screen_labels.end() || !IsWindow(it->second.app)) return;
@@ -1794,6 +1831,9 @@ void forward_scroll(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!child || child == target) break;
         target = child;
     }
+
+    set_labels_click_through(true);
+    SetTimer(main_hwnd, LABEL_SCROLL_TIMER_ID, 300, NULL);
 
     PostMessage(target, msg, wParam, lParam);
 }
@@ -2097,7 +2137,116 @@ void update_screen_labels() {
     show_screen_labels(build_screen_labels(hits));
 }
 
+// Who the messages showing in app are from or to. The lowest one on screen wins, since chats
+// put the newest last. Contacts go first, so a stranger can't push in front of them.
+std::string find_screen_peer(HWND app, bool& others) {
+    std::vector<ScreenHit> hits;
+    others = false;
+
+    if (!screen_mode || !app) return "";
+    {
+        std::lock_guard<std::mutex> lock(screen_mutex);
+        hits = screen_hits;
+    }
+
+    std::stable_sort(hits.begin(), hits.end(), [](const ScreenHit& a, const ScreenHit& b) {
+        return a.rect.bottom < b.rect.bottom;
+    });
+
+    std::string contact, stranger;
+    std::map<std::string, bool> seen;
+
+    for (auto& hit : hits) {
+        if (hit.app != app) continue;
+
+        for (auto& key : get_screen_text(hit.text).peers) {
+            seen[key] = true;
+            (known_peers.count(key) ? contact : stranger) = key;
+        }
+    }
+
+    others = seen.size() > 1;
+    return contact.empty() ? stranger : contact;
+}
+
+void show_not_encrypted() {
+    overlay_segments = {
+        { L"Not encrypted: no contact is selected.", true },
+        { L"Your text is still on the clipboard as it was. Pick a contact in Tyst, then copy it again.", false }
+    };
+    show_overlay();
+}
+
+// Handles text copied in app. Returns what to replace it with, or nothing to leave it alone.
+std::string process_copied_text(const std::string& text, HWND app) {
+    if (has_target) return encrypt_message(text);
+
+    // a question is already open, it applies to the latest copy
+    if (!suggested_peer_key.empty()) {
+        suggested_text = text;
+        return "";
+    }
+
+    std::string key = pending_peer_key.empty() ? find_screen_peer(app, suggested_others) : "";
+
+    if (key.empty() || key == declined_peer_key) {
+        show_not_encrypted();
+        return "";
+    }
+
+    suggested_peer_key = key;
+    suggested_text = text;
+    suggested_app = app;
+
+    if (!PostMessage(main_hwnd, WM_TYST_SUGGEST_PEER, 0, 0)) {
+        suggested_peer_key.clear();
+        show_not_encrypted();
+    }
+
+    return "";
+}
+
+std::wstring new_peer_prompt(const std::string& key) {
+    return L"Add new contact " + peer_display_name(key) + L" and encrypt to them?\n\n"
+        L"Anyone can post a key. Check with the person, over a call or face to face, "
+        L"that their Tyst window shows this same code.";
+}
+
+// Asks about the person on screen. True if they are now the selected contact.
+bool ask_suggested_peer(HWND owner) {
+    std::string key = suggested_peer_key;
+    bool known = known_peers.count(key) != 0;
+
+    std::wstring prompt = known
+        ? L"No contact is selected. You are reading messages with "
+            + peer_display_name(key) + L".\n\nEncrypt to them?"
+        : new_peer_prompt(key);
+
+    if (suggested_others)
+        prompt += L"\n\nThere are messages with other people on screen too. "
+            L"To pick someone else, press Cancel and choose them in Tyst.";
+
+    prompt += L"\n\nWhat you copied is not encrypted until you press OK.";
+
+    int answer = MessageBoxW(owner, prompt.c_str(),
+        known ? L"Tyst - choose contact" : L"Tyst - new contact",
+        MB_OKCANCEL | MB_DEFBUTTON2 | MB_TOPMOST | (known ? MB_ICONQUESTION : MB_ICONWARNING));
+
+    suggested_peer_key.clear();
+
+    if (answer != IDOK) {
+        declined_peer_key = key;
+        return false;
+    }
+
+    if (!known) known_peers[key] = PeerInfo{ key, L"" };
+    set_active_peer(key);
+    return true;
+}
+
 void toggle_screen_mode() {
+    declined_peer_key.clear();
+
     {
         std::lock_guard<std::mutex> lock(screen_mutex);
         screen_hits.clear();
@@ -2227,7 +2376,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             contact_text = L"→ " + peer_display_name(active_peer_key);
         }
         else {
-            contact_text = L"→ No peer key selected.";
+            contact_text = L"→ No contact selected.";
         }
 
 
@@ -2626,6 +2775,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_TIMER:
     {
+        if (wParam == LABEL_SCROLL_TIMER_ID) {
+            KillTimer(hwnd, LABEL_SCROLL_TIMER_ID);
+            set_labels_click_through(false);
+            return 0;
+        }
+
         if (wParam == LABEL_TIMER_ID) {
             step_label_glide();
             return 0;
@@ -2930,15 +3085,32 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         update_screen_labels();
         return 0;
 
+    case WM_TYST_SUGGEST_PEER: {
+        if (suggested_peer_key.empty()) return 0;
+
+        bool accepted = ask_suggested_peer(hwnd);
+        std::string text = suggested_text;
+        suggested_text.clear();
+
+        // only replace it if it is still what's on the clipboard
+        if (accepted && wstring_to_utf8(get_clipboard_text()) == text) {
+            internal_change = true;
+            set_clipboard_text(utf8_to_wstring(encrypt_message(text)));
+        }
+
+        // back to the chat, ready to paste
+        if (IsWindow(suggested_app)) SetForegroundWindow(suggested_app);
+
+        if (!accepted) show_not_encrypted();
+        return 0;
+    }
+
     case WM_TYST_NEW_PEER: {
         if (pending_peer_key.empty()) return 0;
 
         std::string key = pending_peer_key;
 
-        std::wstring prompt =
-            L"Add new contact " + peer_display_name(key) + L" and encrypt to them?\n\n"
-            L"Anyone can post a key. Check with the person, over a call or face to face, "
-            L"that their Tyst window shows this same code.";
+        std::wstring prompt = new_peer_prompt(key);
 
         // Cancel is the default so a stray Enter or Space can't accept a key
         int answer = MessageBoxW(hwnd, prompt.c_str(), L"Tyst - new contact",
@@ -2986,7 +3158,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             }
         }
         else {
-            std::string encrypted = encrypt_message(text);
+            std::string encrypted = process_copied_text(text, GetForegroundWindow());
+            if (encrypted.empty()) return 0;
 
             internal_change = true;
             set_clipboard_text(utf8_to_wstring(encrypted));
