@@ -51,6 +51,7 @@ Tyst makes sure what you send is **not readable plaintext**, even if the platfor
 * Clipboard-based encryption/decryption
 * Zero interaction workflow
 * Asks before trusting a new key
+* Quantum-safe contact keys (X25519 and ML-KEM-768 together), where Windows has ML-KEM
 * Persistent identity (DPAPI)
 * Fingerprint-based peer recognition
 * Real-time overlay for decrypted text
@@ -88,11 +89,25 @@ If you copy text while no contact is selected, Tyst asks whether to encrypt to t
 
 It needs the app to expose its text to Windows and to show the whole message. Where that doesn't work, copy the message instead.
 
+### Quantum-safe keys
+
+Each contact gets one long-term key made from two parts: the usual X25519 shared key and an ML-KEM-768 secret, which Windows provides. Someone who records your messages today and gets a quantum computer later has to break both.
+
+* **Copy own public key** now copies about 1,640 characters instead of 43. It fits in one message.
+* After a contact's key is added, a `PQ` appears after their code. `PQ…` means it is being set up.
+* The person whose X25519 key is larger starts it. Their messages carry about 1,600 extra characters until the other side has answered once, after which messages are normal size again. Until then the other side's messages use the old key.
+* Contacts that can't do it (an older Tyst, or Windows without ML-KEM) work as before and show no `PQ`.
+* Needs a version of Windows with ML-KEM in its crypto API, which came with recent Windows 11 updates. Tyst checks when it starts.
+* Nothing is logged. Old messages stay readable, as before.
+* There is no forward secrecy. Anyone who gets your key files can read all your messages, old and new. If a key leaks, swap new ones.
+* A posted key can't replace one that already works.
+
 ---
 
 ## Dependencies
 
 * libsodium
+* ML-KEM from Windows (`bcrypt`), nothing to download. Building needs Windows SDK 10.0.26100 or newer.
 
 ---
 
@@ -109,7 +124,7 @@ It needs the app to expose its text to Windows and to show the whole message. Wh
 
 | File              | SHA256                                                             |
 | ----------------- | ------------------------------------------------------------------ |
-| Tyst.exe (v0.1.4) | `92E2B52B903075C3A86E6C2CC059A2C5911EA974155194DAD4AE22399397F4CD` |
+| Tyst.exe (v0.1.5) | `5CA92C6DDD532D8F60D55F08B20DA31CF51084CF45D5566F801E052061FC1FBF` |
 
 ```powershell
 Get-FileHash .\Tyst.exe -Algorithm SHA256
@@ -121,15 +136,16 @@ Get-FileHash .\Tyst.exe -Algorithm SHA256
 
 * `identity.bin` → encrypted keypair
 * `peers.bin` → known peers and the selected contact (encrypted)
+* `pq.bin` → your ML-KEM key and the quantum-safe state of each contact (encrypted)
 * `settings.txt` → whether Screen and Encrypt on Enter are on, box opacity, and whether the Encrypt on Enter popup has been shown
 
-Do not share your `identity.bin`.
+Do not share your `identity.bin` or `pq.bin`.
 
 ---
 
 ## ⚠️ Security
 
-* Encryption: libsodium (`crypto_box`)
+* Encryption: libsodium (`crypto_box`), or `crypto_secretbox` with the combined X25519 and ML-KEM-768 key once a contact has it
 * Key exchange: you accept each key (unauthenticated unless you compare codes)
 
 This means:

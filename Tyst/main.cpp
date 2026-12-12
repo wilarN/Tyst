@@ -3508,7 +3508,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         // title
         SetTextColor(hdc, RGB(255, 255, 255));
-        std::wstring title = L"Tyst v0.1.4 [" + instance_id + L"]";
+        std::wstring title = L"Tyst v0.1.5 [" + instance_id + L"]";
         TextOutW(hdc, 20, 20, title.c_str(), static_cast<int>(title.length()));
 
         // status dot
