@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<!-- Draws the Tyst banner. make_banner.py saves it as a picture.
+     To look at it in a browser, open banner.html#1280x400 -->
+
+<head>
+    <meta charset="UTF-8">
+    <title>Tyst banner</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+        }
+
+        #banner {
+            position: relative;
+            overflow: hidden;
+        }
+
+        .side {
+            position: absolute;
+            inset: 0;
+        }
+
+        .red {
+            background: linear-gradient(100deg, #1a0b0d, #3a1015 60%);
+        }
+
+        .green {
+            background: linear-gradient(100deg, #06281d 40%, #0a1512);
+        }
+
+        .cut {
+            background: #e8e8eb;
+        }
+
+        pre {
+            position: absolute;
+            inset: 0;
+            margin: 0;
+            font: 17px/31px Consolas, monospace;
+        }
+
+        .red .dim { color: #8a363d; }
+        .red .bright { color: #ff5a5a; }
+        .green .dim { color: #2f6b54; }
+        .green .bright { color: #00dc82; }
+
+        h1 {
+            position: absolute;
+            left: 0;
+            right: 0;
+            top: 50%;
+            margin: 0;
+            transform: translateY(-54%);
+            text-align: center;
+            font-family: Verdana;
+            font-weight: bold;
+            line-height: 1;
+            letter-spacing: -0.07em;
+            text-indent: -0.07em;
+            color: #e8e8eb;
+        }
+
+        /* Four corners and a label */
+        .reader {
+            position: absolute;
+            --c: #ff5a5a;
+            background:
+                linear-gradient(var(--c) 0 0) 0 0 / 28px 3px, linear-gradient(var(--c) 0 0) 0 0 / 3px 28px,
+                linear-gradient(var(--c) 0 0) 100% 0 / 28px 3px, linear-gradient(var(--c) 0 0) 100% 0 / 3px 28px,
+                linear-gradient(var(--c) 0 0) 0 100% / 28px 3px, linear-gradient(var(--c) 0 0) 0 100% / 3px 28px,
+                linear-gradient(var(--c) 0 0) 100% 100% / 28px 3px, linear-gradient(var(--c) 0 0) 100% 100% / 3px 28px;
+            background-repeat: no-repeat;
+        }
+
+        .reader::after {
+            content: "reading";
+            position: absolute;
+            left: 0;
+            bottom: -31px;
+            padding: 0 9px;
+            background: #ff5a5a;
+            color: #150c0d;
+            font: bold 15px/23px Consolas, monospace;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="banner">
+        <div class="side red">
+            <pre class="dim"></pre>
+            <pre class="bright"></pre>
+            <div class="reader"></div>
+        </div>
+        <div class="side cut"></div>
+        <div class="side green">
+            <pre class="dim"></pre>
+            <pre class="bright"></pre>
+        </div>
+        <h1>Tyst</h1>
+    </div>
+
+    <script>
+        const LINES = [
+            "are you home yet?", "don't tell anyone but I'm moving to Oslo", "the spare key is under the blue pot",
+            "ok call me after work", "I got the job!!", "can you pick up milk on the way",
+            "happy birthday, see you at seven", "I think I left my jacket at yours", "soup again tonight",
+            "what did the doctor say?", "train is late, start without me", "I miss you too",
+            "let's surprise her on Friday", "did you ever tell him?", "sleep well"
+        ];
+        const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+        const [width, height] = (location.hash.slice(1) || "1280x400").split("x").map(Number);
+        const find = selector => document.querySelector(selector);
+
+        find("#banner").style.width = width + "px";
+        find("#banner").style.height = height + "px";
+
+        // Always the same "random" characters, so the picture comes out the same every time
+        let seed = 7;
+        function random() {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            return seed / 2147483648;
+        }
+
+        // The messages, and encrypted text that takes up exactly the same space
+        const columns = Math.ceil(width / 9) + 2;
+        const readable = [], encrypted = [];
+
+        for (let row = 0; row < height / 31; row++) {
+            let plain = "", cipher = "";
+            let next = row * 7 + 2;
+            const shift = row * 17 % 23;
+
+            while (plain.length < columns + shift) {
+                const line = LINES[next++ % LINES.length];
+                const length = Math.max(line.length + 2, 30);
+                const code = Array.from({ length: length - 6 }, () => ALPHABET[random() * 64 | 0]).join("");
+                cipher += "SHHH#:" + code + "  ";
+                plain += line.padEnd(length + 2);
+            }
+            readable.push(plain.slice(shift, shift + columns));
+            encrypted.push(cipher.slice(shift, shift + columns));
+        }
+
+        // Shows the text only inside, or only outside, a soft circle
+        function fill(selector, text, x, y, radius, inside) {
+            const colors = inside ? "#000 50%, transparent" : "transparent 50%, #000";
+            find(selector).textContent = text.join("\n");
+            find(selector).style.maskImage = `radial-gradient(circle ${radius}px at ${x}px ${y}px, ${colors})`;
+        }
+
+        const size = Math.min(height * 0.36, 190);
+        const left = { x: width * 0.2, y: height * 0.42 };
+        const right = { x: width * 0.83, y: height * 0.5 };
+
+        fill(".red .dim", readable, left.x, left.y, size * 1.25, false);
+        fill(".red .bright", readable, left.x, left.y, size * 1.25, true);
+        fill(".green .dim", encrypted, right.x, right.y, size * 0.95, false);
+        fill(".green .bright", readable, right.x, right.y, size * 0.95, true);
+
+        Object.assign(find(".reader").style, {
+            left: left.x - size * 1.05 + "px",
+            top: left.y - size * 0.72 + "px",
+            width: size * 2.1 + "px",
+            height: size * 1.44 + "px"
+        });
+
+        // The diagonal cut, along the stem of the y
+        const lean = height * 0.2;
+        const slice = (from, to) => `polygon(${width / 2 + lean + from}px 0, ${width / 2 + lean + to}px 0, ` +
+            `${width / 2 - lean + to}px 100%, ${width / 2 - lean + from}px 100%)`;
+
+        find(".cut").style.clipPath = slice(-3, 3);
+        find(".green").style.clipPath = slice(3, 9999);
+        find("h1").style.fontSize = Math.min(height * 0.62, width * 0.25) + "px";
+    </script>
+</body>
+
+</html>
