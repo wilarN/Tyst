@@ -1738,6 +1738,7 @@ class ScreenReader {
     ComPtr<IUIAutomationCacheRequest> cache;
     struct Found {
         ComPtr<IUIAutomationElement> element;
+        ComPtr<IUIAutomationTextRange> range; // the text, to ask which part of it is showing
         bool colors_read = false;
         ScreenHit colors;
     };
@@ -1783,9 +1784,55 @@ public:
         found->get_Length(&count);
         for (int i = 0; i < count; i++) {
             ComPtr<IUIAutomationElement> element;
-            if (SUCCEEDED(found->GetElement(i, &element)) && element)
-                elements.push_back({ element });
+            if (FAILED(found->GetElement(i, &element)) || !element) continue;
+
+            Found entry;
+            entry.element = element;
+            entry.range = text_range(element.Get());
+            elements.push_back(std::move(entry));
         }
+    }
+
+    static ComPtr<IUIAutomationTextRange> text_range(IUIAutomationElement* element) {
+        ComPtr<IUIAutomationTextPattern> pattern;
+        ComPtr<IUIAutomationTextChildPattern> child;
+        ComPtr<IUIAutomationTextRange> range;
+
+        if (SUCCEEDED(element->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&pattern))) && pattern)
+            pattern->get_DocumentRange(&range);
+        else if (SUCCEEDED(element->GetCurrentPatternAs(UIA_TextChildPatternId, IID_PPV_ARGS(&child))) && child)
+            child->get_TextRange(&range);
+
+        return range;
+    }
+
+    // The part of the text that is showing. An element can be taller than that, for example a
+    // long code block that scrolls, and a label that big would cover the messages next to it.
+    static bool showing(IUIAutomationTextRange* range, RECT& bounds) {
+        SAFEARRAY* rects = nullptr;
+        if (!range || FAILED(range->GetBoundingRectangles(&rects)) || !rects) return false;
+
+        bool any = false;
+        double* values = nullptr;
+        LONG low = 0, high = -1;
+
+        if (SUCCEEDED(SafeArrayGetLBound(rects, 1, &low)) && SUCCEEDED(SafeArrayGetUBound(rects, 1, &high)) &&
+            SUCCEEDED(SafeArrayAccessData(rects, (void**)&values))) {
+            bounds = { LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN };
+
+            for (LONG i = 0; i + 3 <= high - low; i += 4) {
+                if (values[i + 2] < 1 || values[i + 3] < 1) continue;
+                bounds.left = min(bounds.left, (LONG)floor(values[i]));
+                bounds.top = min(bounds.top, (LONG)floor(values[i + 1]));
+                bounds.right = max(bounds.right, (LONG)ceil(values[i] + values[i + 2]));
+                bounds.bottom = max(bounds.bottom, (LONG)ceil(values[i + 1] + values[i + 3]));
+                any = true;
+            }
+            SafeArrayUnaccessData(rects);
+        }
+
+        SafeArrayDestroy(rects);
+        return any;
     }
 
     // Ask the app for the colors of the text. This reads no pixels.
@@ -1840,6 +1887,19 @@ public:
             if (FAILED(fresh->get_CachedBoundingRectangle(&hit.rect))) continue;
             if (hit.rect.right - hit.rect.left < 20 || hit.rect.bottom - hit.rect.top < 8) continue;
             if (!IntersectRect(&visible, &hit.rect, &window)) continue;
+
+            // Cut off what is not showing, but only when it is clearly more than the text itself,
+            // so the usual few pixels around a line don't matter
+            RECT shown;
+            if (showing(found.range.Get(), shown)) {
+                const LONG slack = 6;
+                if (hit.rect.top < shown.top - slack) hit.rect.top = shown.top;
+                if (hit.rect.bottom > shown.bottom + slack) hit.rect.bottom = shown.bottom;
+                if (hit.rect.left < shown.left - slack) hit.rect.left = shown.left;
+                if (hit.rect.right > shown.right + slack) hit.rect.right = shown.right;
+                if (hit.rect.right - hit.rect.left < 20 || hit.rect.bottom - hit.rect.top < 8) continue;
+            }
+
             if (FAILED(fresh->get_CachedName(&name)) || !name) continue;
 
             hit.window = window;
@@ -3421,7 +3481,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         HFONT font = create_app_font(16);
 
         PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd, &ps);
+        HDC window_dc = BeginPaint(hwnd, &ps);
+
+        // Draw everything off screen and copy it over in one go, or changes flicker
+        RECT client;
+        GetClientRect(hwnd, &client);
+        HDC hdc = CreateCompatibleDC(window_dc);
+        BITMAPINFO bitmap_info{};
+        bitmap_info.bmiHeader = { sizeof(BITMAPINFOHEADER), client.right, -client.bottom, 1, 32, BI_RGB };
+        void* bits = nullptr;
+        HBITMAP buffer = CreateDIBSection(window_dc, &bitmap_info, DIB_RGB_COLORS, &bits, NULL, 0);
+        HGDIOBJ oldBuffer = SelectObject(hdc, buffer);
+
         HFONT oldFont = (HFONT)SelectObject(hdc, font);
 
 
@@ -3680,9 +3751,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 		SelectObject(hdc, oldFont);
         DeleteObject(font);
 
+        BitBlt(window_dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+            ps.rcPaint.bottom - ps.rcPaint.top, hdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        SelectObject(hdc, oldBuffer);
+        DeleteObject(buffer);
+        DeleteDC(hdc);
+
         EndPaint(hwnd, &ps);
         return 0;
     }
+
+    case WM_ERASEBKGND:
+        return 1; // everything is painted in WM_PAINT
 
     case WM_CTLCOLOREDIT: {
         HDC hdc = (HDC)wParam;
