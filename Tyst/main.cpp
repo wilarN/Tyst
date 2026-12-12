@@ -12,6 +12,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <cmath>
 #include "resource.h"
 
 #pragma comment(lib, "crypt32.lib")
@@ -125,6 +126,16 @@ HANDLE screen_wake = nullptr;
 
 std::mutex screen_mutex;
 std::vector<ScreenHit> screen_hits; // guarded by screen_mutex
+
+// Screen text already decrypted, so scrolling doesn't decrypt it again. UI thread only.
+struct ScreenText {
+    bool opened = false;
+    std::wstring text;
+    COLORREF color = 0;
+};
+
+const size_t MAX_SCREEN_TEXTS = 200;
+std::map<std::wstring, ScreenText> screen_texts;
 
 // UI / interaction
 
@@ -423,6 +434,8 @@ void hide_peer_controls() {
 
 
 void save_peers() {
+    screen_texts.clear(); // names or known keys may have changed
+
     std::vector<unsigned char> raw;
 
     uint32_t magic = 0x54595354; // "TYST"
@@ -1229,6 +1242,11 @@ struct ScreenLabel {
 
 const wchar_t LABEL_CLASS[] = L"TystLabel";
 
+// Grow labels a little past the text, so rounded corners don't uncover it
+const int LABEL_GROW_X = 5;
+const int LABEL_GROW_Y = 3;
+const int LABEL_RADIUS = 9;
+
 std::vector<HWND> label_windows;            // reused between updates
 std::map<HWND, ScreenLabel> screen_labels;  // what each visible label shows
 
@@ -1285,6 +1303,17 @@ bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, COLORREF&
     return opened_any;
 }
 
+const ScreenText& get_screen_text(const std::wstring& text) {
+    auto it = screen_texts.find(text);
+    if (it != screen_texts.end()) return it->second;
+
+    if (screen_texts.size() >= MAX_SCREEN_TEXTS) screen_texts.clear();
+
+    ScreenText& entry = screen_texts[text];
+    entry.opened = decrypt_screen_text(text, entry.text, entry.color);
+    return entry;
+}
+
 std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits) {
     std::vector<ScreenLabel> labels;
 
@@ -1300,10 +1329,14 @@ std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits)
         }
         if (has_inner) continue;
 
-        ScreenLabel label;
-        if (!decrypt_screen_text(hits[i].text, label.text, label.color)) continue;
+        const ScreenText& decrypted = get_screen_text(hits[i].text);
+        if (!decrypted.opened) continue;
 
+        ScreenLabel label;
+        label.text = decrypted.text;
+        label.color = decrypted.color;
         label.rect = hits[i].rect;
+        InflateRect(&label.rect, LABEL_GROW_X, LABEL_GROW_Y);
         label.window = hits[i].window;
         labels.push_back(std::move(label));
     }
@@ -1311,28 +1344,11 @@ std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits)
     return labels;
 }
 
-LRESULT CALLBACK LabelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg != WM_PAINT) return DefWindowProc(hwnd, msg, wParam, lParam);
+void draw_label_text(HDC hdc, const ScreenLabel& label, RECT area, int dpi) {
+    const UINT format = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
 
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(hwnd, &ps);
-
-    RECT client;
-    GetClientRect(hwnd, &client);
-
-    HBRUSH bg = CreateSolidBrush(RGB(36, 30, 52));
-    FillRect(hdc, &client, bg);
-    DeleteObject(bg);
-
-    const ScreenLabel& label = screen_labels[hwnd];
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, label.color);
-
-    RECT area = client;
-    InflateRect(&area, -4, -1);
-
-    const UINT format = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
-    int dpi = (int)GetDpiForWindow(hwnd);
 
     // largest size that fits over the original text
     for (int size = 16; size >= 10; size--) {
@@ -1343,16 +1359,76 @@ LRESULT CALLBACK LabelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         DrawTextW(hdc, label.text.c_str(), -1, &needed, format | DT_CALCRECT);
 
         bool fits = needed.bottom <= area.bottom && needed.right <= area.right;
-        if (fits || size == 10)
+        if (fits || size == 10) {
+            if (fits) OffsetRect(&area, 0, (area.bottom - needed.bottom) / 2); // center vertically
             DrawTextW(hdc, label.text.c_str(), -1, &area, format | DT_END_ELLIPSIS);
+        }
 
         SelectObject(hdc, old);
         DeleteObject(font);
         if (fits) break;
     }
+}
 
-    EndPaint(hwnd, &ps);
-    return 0;
+// Draws the label into a bitmap with per-pixel transparency. Window regions can only cut
+// hard, jagged corners, this gives smooth ones.
+void render_label(HWND hwnd, const ScreenLabel& label) {
+    int width = label.rect.right - label.rect.left;
+    int height = label.rect.bottom - label.rect.top;
+    int dpi = (int)GetDpiForWindow(hwnd);
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height; // top-down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    BYTE* pixels = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, (void**)&pixels, nullptr, 0);
+    if (!bitmap) return;
+
+    HDC hdc = CreateCompatibleDC(nullptr);
+    HBITMAP old_bitmap = (HBITMAP)SelectObject(hdc, bitmap);
+
+    RECT all = { 0, 0, width, height };
+    HBRUSH bg = CreateSolidBrush(RGB(36, 30, 52));
+    FillRect(hdc, &all, bg);
+    DeleteObject(bg);
+
+    // start the text where the original starts
+    RECT area = all;
+    InflateRect(&area, -(LABEL_GROW_X + 2), -LABEL_GROW_Y);
+    draw_label_text(hdc, label, area, dpi);
+    GdiFlush();
+
+    // fade out pixels by how far they are outside the rounded shape
+    float radius = min((float)MulDiv(LABEL_RADIUS, dpi, 96), min(width, height) / 2.0f);
+
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            float dx = max(radius - (x + 0.5f), (x + 0.5f) - (width - radius));
+            float dy = max(radius - (y + 0.5f), (y + 0.5f) - (height - radius));
+
+            float coverage = 1.0f;
+            if (dx > 0 && dy > 0)
+                coverage = min(1.0f, max(0.0f, radius - std::sqrt(dx * dx + dy * dy) + 0.5f));
+
+            BYTE* p = pixels + ((size_t)y * width + x) * 4;
+            for (int c = 0; c < 3; c++) p[c] = (BYTE)(p[c] * coverage + 0.5f);
+            p[3] = (BYTE)(255 * coverage + 0.5f);
+        }
+    }
+
+    POINT origin = { 0, 0 };
+    SIZE size = { width, height };
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(hwnd, nullptr, nullptr, &size, hdc, &origin, 0, &blend, ULW_ALPHA);
+
+    SelectObject(hdc, old_bitmap);
+    DeleteDC(hdc);
+    DeleteObject(bitmap);
 }
 
 void show_screen_labels(const std::vector<ScreenLabel>& labels) {
@@ -1369,8 +1445,6 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
         );
         if (!hwnd) break;
 
-        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-
         // Keep decrypted text out of screenshots and screen sharing, or don't show it
         if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
             DestroyWindow(hwnd);
@@ -1380,15 +1454,37 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
         label_windows.push_back(hwnd);
     }
 
-    for (size_t i = 0; i < label_windows.size(); i++) {
-        HWND hwnd = label_windows[i];
+    auto looks_same = [](const ScreenLabel& a, const ScreenLabel& b) {
+        return a.text == b.text && a.color == b.color &&
+            a.rect.right - a.rect.left == b.rect.right - b.rect.left &&
+            a.rect.bottom - a.rect.top == b.rect.bottom - b.rect.top;
+    };
 
-        if (i >= labels.size()) {
-            ShowWindow(hwnd, SW_HIDE);
-            screen_labels.erase(hwnd);
-            continue;
+    // Keep each message in the window already showing it: that only needs a move, not a redraw
+    std::vector<HWND> assigned(labels.size(), nullptr);
+    std::vector<HWND> available = label_windows;
+
+    for (size_t i = 0; i < labels.size(); i++) {
+        for (auto it = available.begin(); it != available.end(); ++it) {
+            auto shown = screen_labels.find(*it);
+            if (shown == screen_labels.end() || !looks_same(shown->second, labels[i])) continue;
+
+            assigned[i] = *it;
+            available.erase(it);
+            break;
+        }
+    }
+
+    for (size_t i = 0; i < labels.size(); i++) {
+        bool redraw = !assigned[i];
+
+        if (redraw) {
+            if (available.empty()) break;
+            assigned[i] = available.back();
+            available.pop_back();
         }
 
+        HWND hwnd = assigned[i];
         const ScreenLabel& label = labels[i];
         const RECT& r = label.rect;
         screen_labels[hwnd] = label;
@@ -1397,11 +1493,21 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
         RECT visible;
         IntersectRect(&visible, &r, &label.window);
         OffsetRect(&visible, -r.left, -r.top);
-        SetWindowRgn(hwnd, CreateRectRgnIndirect(&visible), FALSE);
+
+        RECT current{};
+        if (GetWindowRgnBox(hwnd, &current) == ERROR || !EqualRect(&current, &visible))
+            SetWindowRgn(hwnd, CreateRectRgnIndirect(&visible), TRUE);
 
         SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(hwnd, NULL, TRUE);
+            SWP_NOACTIVATE);
+
+        if (redraw) render_label(hwnd, label);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+
+    for (HWND hwnd : available) {
+        if (!screen_labels.erase(hwnd)) continue;
+        ShowWindow(hwnd, SW_HIDE);
     }
 
     SetThreadDpiAwarenessContext(old_dpi);
@@ -1424,6 +1530,7 @@ void toggle_screen_mode() {
         screen_hits.clear();
     }
 
+    screen_texts.clear();
     screen_mode = !screen_mode;
     SetEvent(screen_wake);
     update_screen_labels();
@@ -2416,7 +2523,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 	AddClipboardFormatListener(hwnd);
 
     WNDCLASS lwc = {};
-    lwc.lpfnWndProc = LabelProc;
+    lwc.lpfnWndProc = DefWindowProc; // drawn by render_label
     lwc.hInstance = hInstance;
     lwc.lpszClassName = LABEL_CLASS;
 
