@@ -178,14 +178,25 @@ std::map<std::wstring, ScreenText> screen_texts;
 
 const UINT WM_TYST_RELEASE_ENTER = WM_APP + 4;
 const UINT WM_TYST_ENTER_DONE = WM_APP + 5;
+const UINT WM_TYST_CONFIRM_CHAT = WM_APP + 6;
 const int ENTER_HOTKEY_ID = 2;
+const int CTRL_ENTER_HOTKEY_ID = 3; // sends too in many apps
 const UINT_PTR ENTER_TIMER_ID = 5;
 
 struct ComposeBox {
     HWND app = nullptr; // null if the focus is not in a suitable text box
     RECT rect{};
+    std::wstring title; // of the window, often names the chat
 
-    bool operator==(const ComposeBox& o) const { return app == o.app && EqualRect(&rect, &o.rect); }
+    bool operator==(const ComposeBox& o) const {
+        return app == o.app && EqualRect(&rect, &o.rect) && title == o.title;
+    }
+};
+
+// Who an encrypted chat was with, so scrolling its messages away doesn't turn encryption off
+struct SeenChat {
+    std::string peer;
+    std::wstring title;
 };
 
 enum class EnterResult { Sent, Busy, Changed, Unreadable, Mixed, NotConfirmed };
@@ -196,6 +207,11 @@ bool enter_claimed = false;
 bool enter_sending = false;
 HWND enter_app = nullptr;
 std::string enter_peer;
+std::wstring enter_title;
+bool enter_confirm = false;             // can't tell who is in this chat, so ask first
+ULONGLONG enter_box_seen = 0;
+std::map<HWND, SeenChat> seen_chats;
+std::map<HWND, std::wstring> plain_chats; // where the user chose normal text
 std::thread enter_thread;
 std::atomic<DWORD> own_clipboard_change{ 0 }; // clipboard changes up to this one were made by Tyst
 
@@ -553,11 +569,14 @@ void save_peers() {
     LocalFree(output.pbData);
 }
 
+bool enter_explained = false; // the Encrypt on Enter popup has been shown
+
 void save_settings() {
     FILE* f;
     if (fopen_s(&f, "settings.txt", "w") != 0) return;
 
     fprintf(f, "box_opacity=%d\n", box_opacity);
+    fprintf(f, "enter_explained=%d\n", enter_explained ? 1 : 0);
     fclose(f);
 }
 
@@ -568,6 +587,8 @@ void load_settings() {
     int value;
     if (fscanf_s(f, "box_opacity=%d", &value) == 1)
         box_opacity = max(0, min(100, value));
+    if (fscanf_s(f, " enter_explained=%d", &value) == 1)
+        enter_explained = value != 0;
     fclose(f);
 }
 
@@ -1429,8 +1450,13 @@ ComposeBox find_compose_box(IUIAutomation* uia, HWND app) {
     RECT rect{};
     if (!get_text_box(uia, element, text, rect)) return box;
 
+    wchar_t title[256] = L"";
+    GetWindowTextW(app, title, 256);
+
     box.app = app;
     box.rect = rect;
+    for (const wchar_t* c = title; *c; c++) // without counters such as "(3)"
+        if (!iswdigit(*c) && !iswspace(*c) && !wcschr(L"()*\x2022\x25CF", *c)) box.title += *c;
     return box;
 }
 
@@ -2471,9 +2497,10 @@ void set_own_clipboard(const std::wstring& text) {
     own_clipboard_change = GetClipboardSequenceNumber();
 }
 
-// Replaces the text in the focused box with its encrypted form and presses Enter. Enter is
+// Replaces the text in the focused box with its encrypted form and presses Enter, or Ctrl+Enter
+// if that was used, since apps differ in which one sends. It is
 // pressed only after reading the box back and finding exactly the encrypted text in it.
-EnterResult encrypt_and_send(HWND app, const std::string& peer) {
+EnterResult encrypt_and_send(HWND app, const std::string& peer, bool ctrl) {
     auto wait_until = [](DWORD timeout, auto condition) {
         ULONGLONG end = GetTickCount64() + timeout;
         while (true) {
@@ -2483,7 +2510,12 @@ EnterResult encrypt_and_send(HWND app, const std::string& peer) {
         }
     };
 
-    if (!wait_until(1000, [] { return GetAsyncKeyState(VK_RETURN) >= 0; })) return EnterResult::Busy;
+    // keys still held down would change what the ones pressed here do
+    if (!wait_until(3000, [] {
+        for (int key : { VK_RETURN, VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN })
+            if (GetAsyncKeyState(key) < 0) return false;
+        return true;
+    })) return EnterResult::Busy;
 
     ComPtr<IUIAutomation> uia;
     ComPtr<IUIAutomationElement> box;
@@ -2529,7 +2561,7 @@ EnterResult encrypt_and_send(HWND app, const std::string& peer) {
 
         std::wstring now;
         if (!read_box(now) || without_spaces(now) != expected) return EnterResult::NotConfirmed;
-        press_key(VK_RETURN, false);
+        press_key(VK_RETURN, ctrl);
         Sleep(100);
         return EnterResult::Sent;
     };
@@ -2589,11 +2621,11 @@ EnterResult encrypt_and_send(HWND app, const std::string& peer) {
     return result;
 }
 
-void enter_thread_main(HWND app, std::string peer) {
+void enter_thread_main(HWND app, std::string peer, bool ctrl) {
     EnterResult result = EnterResult::Unreadable;
 
     if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-        result = encrypt_and_send(app, peer);
+        result = encrypt_and_send(app, peer, ctrl);
         CoUninitialize();
     }
     PostMessage(main_hwnd, WM_TYST_ENTER_DONE, (WPARAM)result, 0);
@@ -2603,8 +2635,11 @@ void enter_thread_main(HWND app, std::string peer) {
 
 HWND enter_badge = nullptr;
 
-// Shows above the text box what Enter will do. Nothing there means Enter is not encrypted.
-void show_enter_badge(const ComposeBox& box, const std::wstring& text, bool warning) {
+// Shows above the text box what Enter will do. The caution is added in red.
+void show_enter_badge(const ComposeBox& box, std::wstring text, bool warning, const std::wstring& caution = L"") {
+    int caution_start = (int)text.size();
+    text += caution;
+
     auto old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     if (!enter_badge) {
@@ -2626,7 +2661,13 @@ void show_enter_badge(const ComposeBox& box, const std::wstring& text, bool warn
     badge.text = text;
     badge.back = RGB(28, 28, 30);
     badge.color = warning ? RGB(255, 95, 95) : RGB(0, 220, 130);
-    badge.rect = { box.rect.right - width, box.rect.top - gap - height, box.rect.right, box.rect.top - gap };
+    if (!caution.empty()) badge.cleartext.push_back({ caution_start, (int)text.size() });
+
+    // lined up with the right side of the box, but not outside the window
+    RECT window = box.rect;
+    GetWindowRect(box.app, &window);
+    int left = max((int)window.left, (int)box.rect.right - width);
+    badge.rect = { left, box.rect.top - gap - height, left + width, box.rect.top - gap };
 
     SetWindowPos(enter_badge, HWND_TOPMOST, badge.rect.left, badge.rect.top, width, height, SWP_NOACTIVATE);
     render_label(enter_badge, badge);
@@ -2652,14 +2693,69 @@ bool is_below_message(const ComposeBox& box) {
 }
 
 void release_enter() {
-    if (enter_claimed) UnregisterHotKey(main_hwnd, ENTER_HOTKEY_ID);
+    if (enter_claimed) {
+        UnregisterHotKey(main_hwnd, ENTER_HOTKEY_ID);
+        UnregisterHotKey(main_hwnd, CTRL_ENTER_HOTKEY_ID);
+    }
     enter_claimed = false;
 }
 
-// Message boxes are at the bottom of a window. Leaves out search boxes and text editors.
+// Both keys or neither, so the green note never covers only one of them
+void claim_enter() {
+    if (enter_claimed) return;
+    if (!RegisterHotKey(main_hwnd, ENTER_HOTKEY_ID, MOD_NOREPEAT, VK_RETURN)) return;
+
+    enter_claimed = RegisterHotKey(main_hwnd, CTRL_ENTER_HOTKEY_ID, MOD_NOREPEAT | MOD_CONTROL, VK_RETURN) != 0;
+    if (!enter_claimed) UnregisterHotKey(main_hwnd, ENTER_HOTKEY_ID);
+}
+
+// Message boxes are at the bottom of a window. Leaves out search boxes, dialogs and editors.
 bool looks_like_message_box(const ComposeBox& box) {
     RECT window;
-    return GetWindowRect(box.app, &window) && box.rect.top > (window.top + window.bottom) / 2;
+    wchar_t name[16] = L"";
+    GetClassNameW(box.app, name, 16);
+    if (wcscmp(name, L"#32770") == 0 || !GetWindowRect(box.app, &window)) return false;
+
+    return (box.rect.top + box.rect.bottom) / 2 > window.top + (window.bottom - window.top) * 6 / 10;
+}
+
+bool is_in_lower_half(const ComposeBox& box) {
+    RECT window;
+    return GetWindowRect(box.app, &window) && box.rect.bottom > (window.top + window.bottom) / 2;
+}
+
+// Decides who Enter encrypts to in this box. Empty if it is left alone.
+std::string choose_enter_peer(const ComposeBox& box, bool& confirm) {
+    confirm = false;
+    if (!box.app) return "";
+
+    bool others = false;
+    std::string visible = is_below_message(box) ? find_screen_peer(box.app, others, true) : "";
+
+    if (!visible.empty()) {
+        plain_chats.erase(box.app);
+        if (visible == declined_peer_key) return "";
+        if (known_peers.count(visible)) seen_chats[box.app] = { visible, box.title };
+        return visible;
+    }
+
+    // no message in view: scrolled away, or a different chat
+    auto plain = plain_chats.find(box.app);
+    if (plain != plain_chats.end() && plain->second == box.title) return "";
+
+    std::string peer;
+    auto seen = seen_chats.find(box.app);
+
+    if (seen != seen_chats.end() && known_peers.count(seen->second.peer) && is_in_lower_half(box)) {
+        peer = seen->second.peer;
+        confirm = seen->second.title != box.title;
+    }
+    else if (has_target && looks_like_message_box(box)) {
+        peer = active_peer_key;
+        confirm = true;
+    }
+
+    return peer == declined_peer_key ? "" : peer;
 }
 
 void update_enter_key() {
@@ -2671,11 +2767,19 @@ void update_enter_key() {
         box = screen_compose;
     }
 
-    bool others = false;
-    enter_peer = box.app && is_below_message(box) ? find_screen_peer(box.app, others, true) : "";
-    enter_app = box.app;
+    // apps sometimes lose track of the box for a moment: don't let Enter through right away
+    if (box.app) enter_box_seen = GetTickCount64();
+    else if (enter_mode && enter_claimed && GetForegroundWindow() == enter_app &&
+        GetTickCount64() - enter_box_seen < 500) {
+        SetTimer(main_hwnd, ENTER_TIMER_ID, 150, NULL);
+        return;
+    }
 
-    if (enter_peer.empty() || enter_peer == declined_peer_key) {
+    enter_peer = choose_enter_peer(box, enter_confirm);
+    enter_app = box.app;
+    enter_title = box.title;
+
+    if (enter_peer.empty()) {
         release_enter();
 
         // say so, or a missing green note is easily overlooked
@@ -2684,14 +2788,14 @@ void update_enter_key() {
         return;
     }
 
-    if (!enter_claimed)
-        enter_claimed = RegisterHotKey(main_hwnd, ENTER_HOTKEY_ID, MOD_NOREPEAT, VK_RETURN) != 0;
+    claim_enter();
 
     std::wstring name = peer_display_name(enter_peer);
     bool selected = has_target && enter_peer == active_peer_key;
 
     if (!enter_claimed) show_enter_badge(box, L"Enter is NOT encrypted", true);
-    else if (selected) show_enter_badge(box, L"Enter encrypts to " + name, false);
+    else if (enter_confirm) show_enter_badge(box, L"Enter asks first", false);
+    else if (selected) show_enter_badge(box, L"Enter encrypts to " + name, false, L" · Send button doesn't");
     else show_enter_badge(box, L"Enter asks about " + name, false);
 }
 
@@ -2699,7 +2803,7 @@ void show_enter_problem(EnterResult result) {
     std::wstring reason;
 
     switch (result) {
-    case EnterResult::Busy: reason = L"The keyboard or clipboard was busy."; break;
+    case EnterResult::Busy: reason = L"The keyboard or clipboard was busy. Let go of Ctrl and Enter right after pressing them."; break;
     case EnterResult::Changed: reason = L"The text box or window changed."; break;
     case EnterResult::Mixed: reason = L"The box has both encrypted and normal text."; break;
     case EnterResult::NotConfirmed:
@@ -2712,15 +2816,51 @@ void show_enter_problem(EnterResult result) {
     show_overlay();
 }
 
-void on_enter_pressed() {
+// Enter was pressed in a chat without encrypted messages in view
+void ask_unseen_chat(HWND owner) {
+    std::string key = suggested_peer_key;
+    HWND app = suggested_app;
+    std::wstring title = enter_title;
+
+    std::wstring prompt = L"No encrypted message is in view, so Tyst can't tell who is in this chat.\n\n"
+        L"Encrypt to " + peer_display_name(key) + L"?\n\n"
+        L"Yes: encrypt here\nNo: send normal text here\nCancel: do nothing\n\n"
+        L"Nothing has been sent. After Yes or No, press Enter again to send.";
+
+    int answer = MessageBoxW(owner, prompt.c_str(), L"Tyst - encrypt here?",
+        MB_YESNOCANCEL | MB_DEFBUTTON3 | MB_TOPMOST | MB_ICONQUESTION);
+
+    suggested_peer_key.clear();
+
+    if (answer == IDYES && known_peers.count(key)) {
+        if (!has_target || key != active_peer_key) set_active_peer(key);
+        seen_chats[app] = { key, title };
+    }
+    else if (answer == IDNO) {
+        plain_chats[app] = title;
+    }
+
+    if (IsWindow(app)) SetForegroundWindow(app);
+    update_enter_key();
+}
+
+void on_enter_pressed(bool ctrl) {
     // a message is going out or a question is open
     if (enter_sending || !suggested_peer_key.empty() || !pending_peer_key.empty()) return;
 
     // another window came to the front just now: the key belongs to that one
     if (GetForegroundWindow() != enter_app) {
         release_enter();
-        press_key(VK_RETURN, false);
+        press_key(VK_RETURN, ctrl);
         SetTimer(main_hwnd, ENTER_TIMER_ID, 100, NULL);
+        return;
+    }
+
+    if (enter_confirm) {
+        suggested_peer_key = enter_peer;
+        suggested_text.clear();
+        suggested_app = enter_app;
+        if (!PostMessage(main_hwnd, WM_TYST_CONFIRM_CHAT, 0, 0)) suggested_peer_key.clear();
         return;
     }
 
@@ -2738,7 +2878,7 @@ void on_enter_pressed() {
 
     enter_sending = true;
     if (enter_thread.joinable()) enter_thread.join();
-    enter_thread = std::thread(enter_thread_main, enter_app, enter_peer);
+    enter_thread = std::thread(enter_thread_main, enter_app, enter_peer, ctrl);
 }
 
 void toggle_screen_mode() {
@@ -2757,8 +2897,24 @@ void toggle_screen_mode() {
     update_enter_key();
 }
 
+void explain_enter_mode() {
+    if (enter_explained) return;
+
+    MessageBoxW(main_hwnd,
+        L"Send with Enter or Ctrl+Enter only.\n\n"
+        L"The app's own Send button sends normal text that anyone in the chat can read.\n\n"
+        L"Look at the note above the text box before you send. Only green means Enter is encrypted.",
+        L"Tyst - Encrypt on Enter", MB_OK | MB_TOPMOST | MB_ICONWARNING);
+
+    enter_explained = true;
+    save_settings();
+}
+
 void toggle_enter_mode() {
+    if (!enter_mode) explain_enter_mode();
+
     enter_mode = !enter_mode;
+    plain_chats.clear();
     declined_peer_key.clear();
 
     if (enter_mode && !screen_mode) toggle_screen_mode();
@@ -3595,7 +3751,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         return 0;
 
     case WM_HOTKEY:
-        if (wParam == ENTER_HOTKEY_ID) on_enter_pressed();
+        if (wParam == ENTER_HOTKEY_ID || wParam == CTRL_ENTER_HOTKEY_ID)
+            on_enter_pressed(wParam == CTRL_ENTER_HOTKEY_ID);
         return 0;
 
     case WM_TYST_RELEASE_ENTER:
@@ -3606,6 +3763,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         enter_sending = false;
         update_enter_key();
         if ((EnterResult)wParam != EnterResult::Sent) show_enter_problem((EnterResult)wParam);
+        return 0;
+
+    case WM_TYST_CONFIRM_CHAT:
+        if (!suggested_peer_key.empty()) ask_unseen_chat(hwnd);
         return 0;
 
     case WM_TYST_SUGGEST_PEER: {

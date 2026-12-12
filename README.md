@@ -81,7 +81,7 @@ The `Box` slider sets how solid the box around the text is. The text itself alwa
 
 Text in red was not encrypted. Anything typed before or after a pasted `SHHH#:` block is sent as normal text.
 
-With `Encrypt on Enter` on, you can write in the chat as usual and press Enter. Tyst encrypts the whole text box, checks that only the encrypted text is in it, and then sends it. If the check fails, nothing is sent. It only works in chats where Tyst can read a message on screen, and a green note above the text box shows who Enter encrypts to. A red note means Enter sends normal text. **Only a green note means Enter encrypts.** The app's own send button always sends normal text.
+With `Encrypt on Enter` on, you can write in the chat as usual and press Enter or Ctrl+Enter. Tyst encrypts the whole text box, checks that only the encrypted text is in it, and then sends it. If the check fails, nothing is sent. Tyst learns who you are writing to from an encrypted message on screen, and remembers it when you scroll away. If it can't tell, Enter sends nothing and Tyst asks first. A green note above the text box shows who Enter encrypts to. A red note means Enter sends normal text. **Only a green note means Enter encrypts.** The app's own send button always sends normal text.
 
 If you copy text while no contact is selected, Tyst asks whether to encrypt to the person whose messages are on screen.
 
@@ -120,7 +120,7 @@ Get-FileHash .\Tyst.exe -Algorithm SHA256
 
 * `identity.bin` → encrypted keypair
 * `peers.bin` → known peers and the selected contact (encrypted)
-* `settings.txt` → box opacity
+* `settings.txt` → box opacity, and whether the Encrypt on Enter popup has been shown
 
 Do not share your `identity.bin`.
 
