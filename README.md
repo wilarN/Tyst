@@ -6,7 +6,7 @@ Encrypted messaging through your clipboard.
 
 [Website](https://wilarn.github.io/Tyst/) · [Download](https://github.com/wilarN/Tyst/releases)
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/wilarN/Tyst)
+[![Ask DeepWiki](images/deepwiki.svg)](https://deepwiki.com/wilarN/Tyst)
 
 <img width="460" height="215" alt="The Tyst window with the selected contact, the switches and the contact list" src="images/window.png" />
 
