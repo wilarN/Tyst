@@ -39,8 +39,6 @@ HWND overlay_hwnd = nullptr;
 HWND active_edit = nullptr;
 HWND tooltip_hwnd = nullptr;
 
-DWORD overlay_spawn_time = 0;
-
 // Clipboard state
 
 std::string last_clipboard_text;
@@ -64,19 +62,22 @@ std::map<std::string, PeerInfo> known_peers;
 std::map<std::string, HWND> peer_edits;
 std::map<std::string, HWND> peer_labels;
 
-std::wstring last_contact_fp;
 std::wstring instance_id;
 std::string active_peer_key;
 
+// Unknown key waiting for the user to accept or reject it
+const UINT WM_TYST_NEW_PEER = WM_APP + 1;
+std::string pending_peer_key;
+
 // Overlay state
 
-DWORD overlay_last_time = 0;
 DWORD copy_feedback_time = 0;
 
-POINT overlay_origin;
-
-BYTE overlay_alpha = 255;
-bool fading_out = false;
+const int OVERLAY_HOTKEY_ID = 1;
+const int OVERLAY_TEXT_WIDTH = 380;
+const int OVERLAY_PAD_X = 12;
+const int OVERLAY_PAD_Y = 10;
+const wchar_t OVERLAY_HINT[] = L"Click or press Esc to close";
 bool overlay_active = false;
 bool overlay_is_decrypted = false;
 
@@ -89,8 +90,6 @@ std::vector<TextSegment> overlay_segments;
 
 enum class DecryptResultType {
     Message,
-    NewPeer,
-    Connected,
     Error
 };
 
@@ -598,6 +597,36 @@ std::string get_current_target_key() {
     );
 }
 
+// The only place that changes who we encrypt to, so the UI can't disagree with it
+void set_active_peer(const std::string& key) {
+    current_target.assign(key.begin(), key.end());
+    has_target = true;
+    active_peer_key = key;
+
+    InvalidateRect(main_hwnd, NULL, TRUE);
+}
+
+// "Nickname [fingerprint]", or just "[fingerprint]" if unnamed
+std::wstring peer_display_name(const std::string& key) {
+    std::wstring fp = L"[" + fingerprint_from_key((const unsigned char*)key.data()) + L"]";
+
+    auto it = known_peers.find(key);
+    if (it != known_peers.end() && !it->second.nickname.empty())
+        return it->second.nickname + L" " + fp;
+
+    return fp;
+}
+
+// Ask about an unknown key. Posted, so the prompt opens after clipboard handling is done.
+// One prompt at a time; copying the key or message again asks again.
+void request_new_peer(const std::string& key) {
+    if (!pending_peer_key.empty()) return;
+
+    pending_peer_key = key;
+    if (!PostMessage(main_hwnd, WM_TYST_NEW_PEER, 0, 0))
+        pending_peer_key.clear();
+}
+
 std::wstring generate_id() {
     const wchar_t charset[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const int length = 6;
@@ -704,30 +733,16 @@ DecryptResult decrypt_message(const std::string& text) {
             crypto_box_PUBLICKEYBYTES
         );
 
-        current_target.assign(data.begin(), data.end());
-        has_target = true;
-
-        // Update fingerprint
-        std::wstring fp = fingerprint_from_key(data.data());
-        last_contact_fp = fp;
-
-        // Update ui + active peer
-        auto it = known_peers.find(key_str);
-
-        std::string fp_str = wstring_to_utf8(fp);
-
-        if (known_peers.find(key_str) == known_peers.end()) {
-            PeerInfo peer{};
-            peer.pubkey = key_str;
-            peer.nickname = L"";
-
-            known_peers[key_str] = peer;
-            save_peers();
-
-            return { DecryptResultType::NewPeer, "[New peer connected]" };
+        // A bare key proves nothing about who posted it, so it never changes the recipient
+        if (known_peers.count(key_str)) {
+            return { DecryptResultType::Message,
+                "[Key of " + wstring_to_utf8(peer_display_name(key_str)) + ", already a contact]" };
         }
 
-        return { DecryptResultType::Connected, "[Connected to " + fp_str + "]" };
+        request_new_peer(key_str);
+
+        return { DecryptResultType::Message,
+            "[New key " + wstring_to_utf8(peer_display_name(key_str)) + "]" };
     }
 
     // normal enc message
@@ -761,35 +776,20 @@ DecryptResult decrypt_message(const std::string& text) {
         return { DecryptResultType::Error, "[Decryption failed]" };
     }
 
-    // update active peer automatically
-    current_target.assign(
-        sender_pub,
-        sender_pub + crypto_box_PUBLICKEYBYTES
-    );
-
-    has_target = true;
-
-
     std::string key((char*)sender_pub, crypto_box_PUBLICKEYBYTES);
-    active_peer_key = key;
-
     std::string msg((char*)decrypted.data(), decrypted.size());
 
-    std::wstring fp = fingerprint_from_key(sender_pub);
-    std::string fp_str = wstring_to_utf8(fp);
-
-    auto it = known_peers.find(key);
-
-    std::string display;
-
-    if (it != known_peers.end() && !it->second.nickname.empty()) {
-        display = wstring_to_utf8(it->second.nickname);
-    }
-    else {
-        display = fp_str;
+    // Only accepted contacts can become the recipient by messaging us
+    if (known_peers.count(key)) {
+        set_active_peer(key);
+        return { DecryptResultType::Message,
+            wstring_to_utf8(peer_display_name(key)) + " " + msg };
     }
 
-    return { DecryptResultType::Message, "[" + display + "] " + msg };
+    request_new_peer(key);
+
+    return { DecryptResultType::Message,
+        "[Unknown sender] " + wstring_to_utf8(peer_display_name(key)) + " " + msg };
 }
 
 #pragma endregion
@@ -846,12 +846,6 @@ std::vector<TextSegment> build_segments(const std::string& text) {
         std::string block = text.substr(found, end - found);
         auto result = decrypt_message(block);
 
-        // ui 
-        if (result.type == DecryptResultType::NewPeer ||
-            result.type == DecryptResultType::Connected) {
-            InvalidateRect(main_hwnd, NULL, TRUE);
-        }
-
         segments.push_back({
             to_wstring(result.text),
             true
@@ -885,42 +879,96 @@ bool is_encrypted(const std::string& text) {
 #pragma region overlay_logic
 // Overlay logic
 
-void show_overlay(bool is_decrypted) {
-
-    overlay_spawn_time = GetTickCount();
-
-    // prevent rapid re-trigger (200ms window)
-    if (overlay_spawn_time - overlay_last_time < 200) return;
-
-    overlay_last_time = overlay_spawn_time;
-    // prevent spam / restart loop
-    if (overlay_active) return;
-
-    overlay_active = true;
-
-    overlay_alpha = 255;
-    fading_out = false;
-
-    SetLayeredWindowAttributes(overlay_hwnd, 0, overlay_alpha, LWA_ALPHA);
-
-    GetCursorPos(&overlay_origin);
-
-    SetWindowPos(
-        overlay_hwnd,
-        HWND_TOPMOST,
-        overlay_origin.x + 10,
-        overlay_origin.y - 60,
-        10, 10,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW
+HFONT create_overlay_font(int height) {
+    return CreateFontW(
+        height, 0, 0, 0,
+        FW_MEDIUM,
+        FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE,
+        L"Segoe UI Emoji"
     );
+}
+
+// Lays out the popup text and returns the total height. Draws only if draw is true,
+// so measuring and painting can't disagree.
+int layout_overlay(HDC hdc, bool draw) {
+    int y = OVERLAY_PAD_Y;
+
+    auto add_text = [&](const wchar_t* text, COLORREF color) {
+        RECT r = { OVERLAY_PAD_X, y, OVERLAY_PAD_X + OVERLAY_TEXT_WIDTH, y };
+        DrawTextW(hdc, text, -1, &r, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+
+        if (draw) {
+            SetTextColor(hdc, color);
+            DrawTextW(hdc, text, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
+        }
+
+        y = r.bottom;
+    };
+
+    HFONT font = create_overlay_font(16);
+    HFONT hint_font = create_overlay_font(12);
+    HFONT old_font = (HFONT)SelectObject(hdc, font);
+
+    for (auto& seg : overlay_segments)
+        add_text(seg.text.c_str(), seg.is_decrypted ? RGB(255, 80, 80) : RGB(230, 230, 230));
+
+    y += 6;
+    SelectObject(hdc, hint_font);
+    add_text(OVERLAY_HINT, RGB(130, 130, 140));
+
+    SelectObject(hdc, old_font);
+    DeleteObject(font);
+    DeleteObject(hint_font);
+
+    return y + OVERLAY_PAD_Y;
+}
+
+// Stays up until hide_overlay. A new message replaces the one being shown.
+void show_overlay() {
+    HDC hdc = GetDC(overlay_hwnd);
+    int height = layout_overlay(hdc, false);
+    ReleaseDC(overlay_hwnd, hdc);
+
+    int width = OVERLAY_TEXT_WIDTH + 2 * OVERLAY_PAD_X;
+
+    POINT cursor;
+    GetCursorPos(&cursor);
+
+    // keep the whole popup on screen, so it can always be read and clicked
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfo(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT area = mi.rcWork;
+
+    height = min(height, (int)(area.bottom - area.top));
+
+    int x = max((int)area.left, min((int)cursor.x + 10, (int)area.right - width));
+    int y = max((int)area.top, min((int)cursor.y - 60, (int)area.bottom - height));
+
+    SetWindowRgn(overlay_hwnd, CreateRoundRectRgn(0, 0, width, height, 16, 16), TRUE);
+    SetWindowPos(overlay_hwnd, HWND_TOPMOST, x, y, width, height,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     InvalidateRect(overlay_hwnd, NULL, TRUE);
     UpdateWindow(overlay_hwnd);
 
-    SetTimer(overlay_hwnd, 1, 50, NULL);
+    // Esc is only claimed while the popup is visible. No keyboard hook involved.
+    if (!overlay_active)
+        RegisterHotKey(overlay_hwnd, OVERLAY_HOTKEY_ID, MOD_NOREPEAT, VK_ESCAPE);
+
+    overlay_active = true;
 }
 
-
+void hide_overlay() {
+    UnregisterHotKey(overlay_hwnd, OVERLAY_HOTKEY_ID);
+    ShowWindow(overlay_hwnd, SW_HIDE);
+    overlay_active = false;
+}
 
 void update_window_region(HWND hwnd, int width, int height) {
     HRGN old = CreateRectRgn(0, 0, 0, 0);
@@ -1036,14 +1084,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         std::wstring contact_text;
 
         if (has_target) {
-            contact_text = L"→ " + last_contact_fp;
+            contact_text = L"→ " + peer_display_name(active_peer_key);
         }
         else {
             contact_text = L"→ No peer key selected.";
         }
 
 
-        TextOutW(hdc, 50, 75, contact_text.c_str(), static_cast<int>(contact_text.length()));
+        RECT contact_rect = { 50, 75, 250, 95 };
+        DrawTextW(hdc, contact_text.c_str(), -1, &contact_rect,
+            DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
         // border
         int padding = 2;
@@ -1316,7 +1366,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         ti.uId = 1;
 
         if (hovering_peer) {
-            ti.lpszText = (LPWSTR)L"Left click: copy key\nRight click: rename";
+            ti.lpszText = (LPWSTR)L"Left click: encrypt to this contact\nMiddle click: copy key\nRight click: rename";
         }
         else {
             ti.lpszText = (LPWSTR)L"";
@@ -1460,22 +1510,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
                 if (PtInRect(&row, pt)) {
 
-                    // set as active peer
-                    current_target.assign(
-                        (unsigned char*)key.data(),
-                        (unsigned char*)key.data() + crypto_box_PUBLICKEYBYTES
-                    );
-
-                    has_target = true;
-                    active_peer_key = key;
-
-                    // update fingerprint display
-                    last_contact_fp = fingerprint_from_key(
-                        (const unsigned char*)key.data()
-                    );
-
-                    // refresh ui
-                    InvalidateRect(hwnd, NULL, TRUE);
+                    set_active_peer(key);
 
                     return 0;
                 }
@@ -1675,6 +1710,31 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     }
 
 
+    case WM_TYST_NEW_PEER: {
+        if (pending_peer_key.empty()) return 0;
+
+        std::string key = pending_peer_key;
+
+        std::wstring prompt =
+            L"Add new contact " + peer_display_name(key) + L" and encrypt to them?\n\n"
+            L"Anyone can post a key. Check with the person, over a call or face to face, "
+            L"that their Tyst window shows this same code.";
+
+        // Cancel is the default so a stray Enter or Space can't accept a key
+        int answer = MessageBoxW(hwnd, prompt.c_str(), L"Tyst - new contact",
+            MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TOPMOST);
+
+        pending_peer_key.clear();
+
+        if (answer == IDOK) {
+            known_peers[key] = PeerInfo{ key, L"" };
+            save_peers();
+            set_active_peer(key);
+        }
+
+        return 0;
+    }
+
     case WM_CLIPBOARDUPDATE: {
         if (!g_enabled) return 0;
 
@@ -1698,7 +1758,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             std::string replaced = rebuild_text(overlay_segments);
 
             if (replaced != text) {
-                show_overlay(true);
+                show_overlay();
 
                 internal_change = true;
                 set_clipboard_text(utf8_to_wstring(replaced));
@@ -1740,130 +1800,20 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         SetBkMode(hdc, TRANSPARENT);
 
-        HFONT font = CreateFontW(
-            16, 0, 0, 0,
-            FW_MEDIUM,
-            FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE,
-            L"Segoe UI Emoji"
-        );
-        HFONT oldFont = (HFONT)SelectObject(hdc, font);
-
-        SelectObject(hdc, font);
-
-        int x = 12;
-        int y = 10;
-        int max_width = 380;
-
-        int total_height = 0;
-
-        for (auto& seg : overlay_segments) {
-            RECT r = { x, y, x + max_width, 1000 };
-
-            DrawTextW(
-                hdc,
-                seg.text.c_str(),
-                -1,
-                &r,
-                DT_WORDBREAK | DT_CALCRECT
-            );
-
-            total_height += (r.bottom - r.top);
-        }
-
-        int width = max_width + 24;
-        int height = total_height + 20;
-
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0, 0,
-            width,
-            height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
-        );
-
-        int y_offset = y;
-
-        for (auto& seg : overlay_segments) {
-
-            RECT r = { x, y_offset, width - 12, height };
-
-            if (seg.is_decrypted)
-                SetTextColor(hdc, RGB(255, 80, 80));
-            else
-                SetTextColor(hdc, RGB(230, 230, 230));
-
-            DrawTextW(
-                hdc,
-                seg.text.c_str(),
-                -1,
-                &r,
-                DT_WORDBREAK
-            );
-
-            // measure again to move cursor properly
-            RECT measure = { x, y_offset, width - 12, height };
-
-            DrawTextW(
-                hdc,
-                seg.text.c_str(),
-                -1,
-                &measure,
-                DT_WORDBREAK | DT_CALCRECT
-            );
-
-            y_offset += (measure.bottom - measure.top);
-        }
-
-
-        SelectObject(hdc, oldFont);
-        DeleteObject(font);
+        layout_overlay(hdc, true);
 
         EndPaint(hwnd, &ps);
         return 0;
     }
 
-    case WM_DESTROY: {
-        KillTimer(hwnd, 1);
+    // don't take focus away from the app being used
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+
+    case WM_LBUTTONDOWN:
+    case WM_HOTKEY:
+        hide_overlay();
         return 0;
-    }
-
-    case WM_TIMER: {
-        POINT current;
-        GetCursorPos(&current);
-
-        int dx = abs(current.x - overlay_origin.x);
-        int dy = abs(current.y - overlay_origin.y);
-
-        // start fade when mouse moves
-        if (!fading_out && (dx > 5 || dy > 5)) {
-            fading_out = true;
-        }
-
-        if (!fading_out && GetTickCount() - overlay_spawn_time > 2000) {
-            fading_out = true;
-        }
-
-        if (fading_out) {
-            if (overlay_alpha > 10) {
-                overlay_alpha -= 10;
-                SetLayeredWindowAttributes(hwnd, 0, overlay_alpha, LWA_ALPHA);
-            }
-            else {
-                ShowWindow(hwnd, SW_HIDE);
-                KillTimer(hwnd, 1);
-
-				overlay_active = false;
-            }
-        }
-
-        return 0;
-    }
     }
 
     return DefWindowProc(hwnd, msg, wParam, lParam);
@@ -1981,20 +1931,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     owc.lpfnWndProc = OverlayProc;
     owc.hInstance = hInstance;
     owc.lpszClassName = OVERLAY_CLASS;
+    owc.hCursor = LoadCursor(nullptr, IDC_HAND);
 
     RegisterClass(&owc);
 
     overlay_hwnd = CreateWindowEx(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         OVERLAY_CLASS,
         L"",
         WS_POPUP,
         0, 0, 200, 50,
         nullptr, nullptr, hInstance, nullptr
     );
-
-    HRGN rgn = CreateRoundRectRgn(0, 0, 400, 200, 16, 16);
-    SetWindowRgn(overlay_hwnd, rgn, TRUE);
 
 	AddClipboardFormatListener(hwnd);
 
