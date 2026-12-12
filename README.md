@@ -62,6 +62,18 @@ Tyst makes sure what you send is **not readable plaintext**, even if the platfor
 2. Paste/send anywhere
 3. Copy it again → decrypted
 
+### Screen mode
+
+Click `Screen: off` in the Tyst window to turn it on. Tyst then finds encrypted messages in the window you are using and shows the decrypted text over them, without copying.
+
+* Uses Windows UI Automation, the interface screen readers use
+* Read-only: no hooks, no injection, no screenshots, no input sent to other apps
+* Only text containing `SHHH#:` is passed to Tyst
+* Skips windows that block screen capture
+* Decrypted labels are hidden from screenshots and screen sharing
+
+It needs the app to expose its text to Windows and to show the whole message. Where that doesn't work, copy the message instead.
+
 ---
 
 ## Dependencies

@@ -7,10 +7,17 @@
 #include <map>
 #include <cstring>
 #include <CommCtrl.h>
+#include <UIAutomation.h>
+#include <wrl/client.h>
+#include <thread>
+#include <atomic>
+#include <mutex>
 #include "resource.h"
 
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "Comctl32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 
 #pragma region vars
 
@@ -98,10 +105,32 @@ struct DecryptResult {
     std::string text;
 };
 
+// Screen mode state. The reader thread only finds text; decrypting and drawing stay on the UI thread.
+
+const UINT WM_TYST_SCREEN = WM_APP + 2;
+
+struct ScreenHit {
+    RECT rect;          // where the text is on screen
+    RECT window;        // the window it belongs to, labels never extend past it
+    std::wstring text;
+
+    bool operator==(const ScreenHit& o) const {
+        return EqualRect(&rect, &o.rect) && EqualRect(&window, &o.window) && text == o.text;
+    }
+};
+
+std::atomic<bool> screen_mode{ false };
+std::atomic<bool> screen_thread_running{ false };
+HANDLE screen_wake = nullptr;
+
+std::mutex screen_mutex;
+std::vector<ScreenHit> screen_hits; // guarded by screen_mutex
+
 // UI / interaction
 
 RECT toggle_rect = { 150, 55, 200, 75 };
 RECT status_rect = { 40, 50, 140, 80 };
+RECT screen_rect = { 145, 52, 250, 74 };
 RECT copykey_rect = { 20, 110, 240, 140 };
 RECT sidebar_toggle_rect = { 210, 10, 250, 40 };
 
@@ -714,6 +743,49 @@ std::wstring get_fingerprint() {
     return fingerprint_from_key(MY_PUBLIC_KEY);
 }
 
+struct OpenedMessage {
+    std::string peer;   // the other person's key
+    std::string text;
+    bool own = false;   // sent by us to peer
+};
+
+// Opens an encrypted block without changing any state
+bool open_message(const std::string& block, OpenedMessage& out) {
+    if (block.rfind(PREFIX, 0) != 0) return false;
+
+    std::vector<unsigned char> data = base64_decode(block.substr(PREFIX.size()));
+
+    const size_t header = crypto_box_PUBLICKEYBYTES + crypto_box_NONCEBYTES;
+    if (data.size() < header + crypto_box_MACBYTES) return false;
+
+    const unsigned char* nonce = data.data() + crypto_box_PUBLICKEYBYTES;
+    std::string plain(data.size() - header - crypto_box_MACBYTES, '\0');
+
+    auto try_open = [&](const std::string& peer) {
+        if (crypto_box_open_easy(
+            (unsigned char*)plain.data(),
+            data.data() + header,
+            data.size() - header,
+            nonce,
+            (const unsigned char*)peer.data(),
+            MY_SECRET_KEY
+        ) != 0) return false;
+
+        out.peer = peer;
+        out.text = plain;
+        return true;
+    };
+
+    out.own = memcmp(data.data(), MY_PUBLIC_KEY, crypto_box_PUBLICKEYBYTES) == 0;
+    if (!out.own) return try_open(pubkey_to_string(data.data()));
+
+    // Our own message: the shared key is the same both ways, so find who it was sent to
+    for (auto& [key, peer] : known_peers)
+        if (try_open(key)) return true;
+
+    return false;
+}
+
 DecryptResult decrypt_message(const std::string& text) {
     std::string encoded = text.substr(PREFIX.size());
 
@@ -746,38 +818,22 @@ DecryptResult decrypt_message(const std::string& text) {
     }
 
     // normal enc message
-    size_t offset = 0;
-
     if (data.size() < crypto_box_PUBLICKEYBYTES + crypto_box_NONCEBYTES + crypto_box_MACBYTES) {
         return  { DecryptResultType::Error, "[Invalid data]" };
     }
 
-    unsigned char* sender_pub = data.data();
-    offset += crypto_box_PUBLICKEYBYTES;
-
-    unsigned char* nonce = data.data() + offset;
-    offset += crypto_box_NONCEBYTES;
-
-    unsigned char* ciphertext = data.data() + offset;
-    size_t ciphertext_len = data.size() - offset;
-
-    std::vector<unsigned char> decrypted(
-        ciphertext_len - crypto_box_MACBYTES
-    );
-
-    if (crypto_box_open_easy(
-        decrypted.data(),
-        ciphertext,
-        ciphertext_len,
-        nonce,
-        sender_pub,
-        MY_SECRET_KEY
-    ) != 0) {
+    OpenedMessage opened;
+    if (!open_message(text, opened)) {
         return { DecryptResultType::Error, "[Decryption failed]" };
     }
 
-    std::string key((char*)sender_pub, crypto_box_PUBLICKEYBYTES);
-    std::string msg((char*)decrypted.data(), decrypted.size());
+    const std::string& key = opened.peer;
+    const std::string& msg = opened.text;
+
+    if (opened.own) {
+        return { DecryptResultType::Message,
+            "[You to] " + wstring_to_utf8(peer_display_name(key)) + " " + msg };
+    }
 
     // Only accepted contacts can become the recipient by messaging us
     if (known_peers.count(key)) {
@@ -983,6 +1039,399 @@ void update_window_region(HWND hwnd, int width, int height) {
 #pragma endregion
 
 
+#pragma region screen_mode
+// Screen mode
+//
+// Finds encrypted messages in the active window through UI Automation, the interface
+// screen readers use, and draws the decrypted text over them. It is read-only: no hooks,
+// no injection, no screenshots, no input is sent. The search runs on Windows' side, so
+// Tyst only ever receives text that contains PREFIX.
+
+const size_t MAX_SCREEN_LABELS = 50;
+const DWORD SCREEN_TRACK_MS = 60;   // follow scrolling
+const DWORD SCREEN_SEARCH_MS = 500; // look for new messages
+
+class ScreenReader {
+    template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
+
+    ComPtr<IUIAutomation> uia;
+    ComPtr<IUIAutomationCondition> condition;
+    ComPtr<IUIAutomationCacheRequest> cache;
+    std::vector<ComPtr<IUIAutomationElement>> elements;
+
+public:
+    bool init() {
+        if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&uia)))) return false;
+
+        // don't wait long for an app that has stopped responding
+        ComPtr<IUIAutomation2> uia2;
+        if (SUCCEEDED(uia.As(&uia2))) {
+            uia2->put_ConnectionTimeout(1000);
+            uia2->put_TransactionTimeout(2000);
+        }
+
+        VARIANT prefix;
+        prefix.vt = VT_BSTR;
+        prefix.bstrVal = SysAllocString(to_wstring(PREFIX).c_str());
+        HRESULT hr = uia->CreatePropertyConditionEx(UIA_NamePropertyId, prefix,
+            PropertyConditionFlags_MatchSubstring, &condition);
+        VariantClear(&prefix);
+        if (FAILED(hr)) return false;
+
+        if (FAILED(uia->CreateCacheRequest(&cache))) return false;
+        cache->AddProperty(UIA_NamePropertyId);
+        cache->AddProperty(UIA_BoundingRectanglePropertyId);
+        cache->AddProperty(UIA_IsOffscreenPropertyId);
+        return true;
+    }
+
+    void clear() { elements.clear(); }
+
+    // Slow: search the whole window
+    void search(HWND hwnd) {
+        ComPtr<IUIAutomationElement> root;
+        ComPtr<IUIAutomationElementArray> found;
+
+        if (FAILED(uia->ElementFromHandle(hwnd, &root)) || !root ||
+            FAILED(root->FindAllBuildCache(TreeScope_Descendants, condition.Get(), cache.Get(), &found)) ||
+            !found) {
+            elements.clear();
+            return;
+        }
+
+        elements.clear();
+
+        int count = 0;
+        found->get_Length(&count);
+        for (int i = 0; i < count; i++) {
+            ComPtr<IUIAutomationElement> element;
+            if (SUCCEEDED(found->GetElement(i, &element)) && element)
+                elements.push_back(element);
+        }
+    }
+
+    // Fast: re-read only what search found. Anything that is gone drops out.
+    std::vector<ScreenHit> read(HWND hwnd) {
+        std::vector<ScreenHit> hits;
+
+        RECT window{};
+        if (elements.empty() || !GetWindowRect(hwnd, &window)) return hits;
+
+        for (auto& element : elements) {
+            if (hits.size() >= MAX_SCREEN_LABELS) break;
+
+            ComPtr<IUIAutomationElement> fresh;
+            if (FAILED(element->BuildUpdatedCache(cache.Get(), &fresh)) || !fresh) continue;
+
+            BOOL offscreen = TRUE;
+            ScreenHit hit{};
+            BSTR name = nullptr;
+            RECT visible;
+
+            if (FAILED(fresh->get_CachedIsOffscreen(&offscreen)) || offscreen) continue;
+            if (FAILED(fresh->get_CachedBoundingRectangle(&hit.rect))) continue;
+            if (hit.rect.right - hit.rect.left < 20 || hit.rect.bottom - hit.rect.top < 8) continue;
+            if (!IntersectRect(&visible, &hit.rect, &window)) continue;
+            if (FAILED(fresh->get_CachedName(&name)) || !name) continue;
+
+            hit.window = window;
+            hit.text.assign(name, SysStringLen(name));
+            SysFreeString(name);
+            hits.push_back(std::move(hit));
+        }
+
+        return hits;
+    }
+};
+
+// The active window, unless it is Tyst itself or it blocks screen capture
+HWND get_readable_window() {
+    HWND hwnd = GetForegroundWindow();
+    if (!hwnd || IsIconic(hwnd)) return nullptr;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId()) return nullptr;
+
+    DWORD affinity = WDA_NONE;
+    if (GetWindowDisplayAffinity(hwnd, &affinity) && affinity != WDA_NONE) return nullptr;
+
+    return hwnd;
+}
+
+void screen_thread_main() {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return;
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    {
+        ScreenReader reader;
+        bool ready = reader.init();
+
+        HWND last_window = nullptr;
+        ULONGLONG next_search = 0;
+        std::vector<ScreenHit> published;
+
+        while (ready && screen_thread_running) {
+            if (!screen_mode) {
+                reader.clear();
+                published.clear();
+                last_window = nullptr;
+                WaitForSingleObject(screen_wake, INFINITE);
+                continue;
+            }
+
+            HWND hwnd = get_readable_window();
+
+            if (hwnd != last_window) {
+                reader.clear();
+                last_window = hwnd;
+                next_search = 0;
+            }
+
+            if (hwnd && GetTickCount64() >= next_search) {
+                ULONGLONG start = GetTickCount64();
+                reader.search(hwnd);
+                ULONGLONG end = GetTickCount64();
+
+                // back off in windows that are slow to search
+                next_search = end + max((ULONGLONG)SCREEN_SEARCH_MS, (end - start) * 5);
+            }
+
+            std::vector<ScreenHit> hits;
+            if (hwnd) hits = reader.read(hwnd);
+            if (GetForegroundWindow() != hwnd) hits.clear();
+
+            if (hits != published) {
+                published = hits;
+                {
+                    std::lock_guard<std::mutex> lock(screen_mutex);
+                    screen_hits = std::move(hits);
+                }
+                PostMessage(main_hwnd, WM_TYST_SCREEN, 0, 0);
+            }
+
+            WaitForSingleObject(screen_wake, SCREEN_TRACK_MS);
+        }
+    }
+
+    CoUninitialize();
+}
+
+// Labels (UI thread)
+
+struct ScreenLabel {
+    RECT rect{};
+    RECT window{};
+    std::wstring text;
+    COLORREF color = 0;
+};
+
+const wchar_t LABEL_CLASS[] = L"TystLabel";
+
+std::vector<HWND> label_windows;            // reused between updates
+std::map<HWND, ScreenLabel> screen_labels;  // what each visible label shows
+
+// Replaces every block we can open with its text. False if there are none.
+bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, COLORREF& color) {
+    static const char* BLOCK_CHARS =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    std::string text = wstring_to_utf8(wtext);
+    std::string result;
+    bool opened_any = false;
+    size_t pos = 0;
+
+    color = RGB(235, 235, 240);
+
+    while (true) {
+        size_t start = text.find(PREFIX, pos);
+        if (start == std::string::npos) break;
+
+        size_t end = text.find_first_not_of(BLOCK_CHARS, start + PREFIX.size());
+        if (end == std::string::npos) end = text.size();
+
+        result += text.substr(pos, start - pos);
+
+        std::string block = text.substr(start, end - start);
+        OpenedMessage opened;
+
+        if (open_message(block, opened)) {
+            std::string name = wstring_to_utf8(peer_display_name(opened.peer));
+
+            if (opened.own) {
+                result += "You to " + name + ": ";
+            }
+            else if (known_peers.count(opened.peer)) {
+                result += name + ": ";
+            }
+            else {
+                result += "Unknown sender " + name + ": ";
+                color = RGB(255, 170, 60);
+            }
+
+            result += opened.text;
+            opened_any = true;
+        }
+        else {
+            result += block;
+        }
+
+        pos = end;
+    }
+
+    result += text.substr(pos);
+    out = to_wstring(result);
+    return opened_any;
+}
+
+std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits) {
+    std::vector<ScreenLabel> labels;
+
+    for (size_t i = 0; i < hits.size(); i++) {
+
+        // Apps often expose a message and its container. Keep only the innermost one.
+        bool has_inner = false;
+        for (size_t j = 0; j < hits.size() && !has_inner; j++) {
+            RECT common;
+            if (i == j || !IntersectRect(&common, &hits[i].rect, &hits[j].rect)) continue;
+            if (!EqualRect(&common, &hits[j].rect)) continue;
+            has_inner = !EqualRect(&hits[i].rect, &hits[j].rect) || j > i;
+        }
+        if (has_inner) continue;
+
+        ScreenLabel label;
+        if (!decrypt_screen_text(hits[i].text, label.text, label.color)) continue;
+
+        label.rect = hits[i].rect;
+        label.window = hits[i].window;
+        labels.push_back(std::move(label));
+    }
+
+    return labels;
+}
+
+LRESULT CALLBACK LabelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg != WM_PAINT) return DefWindowProc(hwnd, msg, wParam, lParam);
+
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+
+    RECT client;
+    GetClientRect(hwnd, &client);
+
+    HBRUSH bg = CreateSolidBrush(RGB(36, 30, 52));
+    FillRect(hdc, &client, bg);
+    DeleteObject(bg);
+
+    const ScreenLabel& label = screen_labels[hwnd];
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, label.color);
+
+    RECT area = client;
+    InflateRect(&area, -4, -1);
+
+    const UINT format = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+    int dpi = (int)GetDpiForWindow(hwnd);
+
+    // largest size that fits over the original text
+    for (int size = 16; size >= 10; size--) {
+        HFONT font = create_overlay_font(MulDiv(size, dpi, 96));
+        HFONT old = (HFONT)SelectObject(hdc, font);
+
+        RECT needed = area;
+        DrawTextW(hdc, label.text.c_str(), -1, &needed, format | DT_CALCRECT);
+
+        bool fits = needed.bottom <= area.bottom && needed.right <= area.right;
+        if (fits || size == 10)
+            DrawTextW(hdc, label.text.c_str(), -1, &area, format | DT_END_ELLIPSIS);
+
+        SelectObject(hdc, old);
+        DeleteObject(font);
+        if (fits) break;
+    }
+
+    EndPaint(hwnd, &ps);
+    return 0;
+}
+
+void show_screen_labels(const std::vector<ScreenLabel>& labels) {
+    // positions from UI Automation are real pixels, so the labels must use them too
+    auto old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    while (label_windows.size() < labels.size()) {
+        // layered + transparent: clicks go through to the app underneath
+        HWND hwnd = CreateWindowEx(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            LABEL_CLASS, L"", WS_POPUP,
+            0, 0, 1, 1,
+            nullptr, nullptr, GetModuleHandle(NULL), nullptr
+        );
+        if (!hwnd) break;
+
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+
+        // Keep decrypted text out of screenshots and screen sharing, or don't show it
+        if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
+            DestroyWindow(hwnd);
+            break;
+        }
+
+        label_windows.push_back(hwnd);
+    }
+
+    for (size_t i = 0; i < label_windows.size(); i++) {
+        HWND hwnd = label_windows[i];
+
+        if (i >= labels.size()) {
+            ShowWindow(hwnd, SW_HIDE);
+            screen_labels.erase(hwnd);
+            continue;
+        }
+
+        const ScreenLabel& label = labels[i];
+        const RECT& r = label.rect;
+        screen_labels[hwnd] = label;
+
+        // cut off whatever sticks out of the app's window
+        RECT visible;
+        IntersectRect(&visible, &r, &label.window);
+        OffsetRect(&visible, -r.left, -r.top);
+        SetWindowRgn(hwnd, CreateRectRgnIndirect(&visible), FALSE);
+
+        SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(hwnd, NULL, TRUE);
+    }
+
+    SetThreadDpiAwarenessContext(old_dpi);
+}
+
+void update_screen_labels() {
+    std::vector<ScreenHit> hits;
+
+    if (screen_mode) {
+        std::lock_guard<std::mutex> lock(screen_mutex);
+        hits = screen_hits;
+    }
+
+    show_screen_labels(build_screen_labels(hits));
+}
+
+void toggle_screen_mode() {
+    {
+        std::lock_guard<std::mutex> lock(screen_mutex);
+        screen_hits.clear();
+    }
+
+    screen_mode = !screen_mode;
+    SetEvent(screen_wake);
+    update_screen_labels();
+}
+
+#pragma endregion
+
+
 #pragma region window_procs
 // Win procs
 
@@ -1079,6 +1528,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         std::wstring status = g_enabled ? L"Enabled" : L"Disabled";
         TextOutW(hdc, 50, 58, status.c_str(), static_cast<int>(status.length()));
+
+        // screen mode switch
+        SetTextColor(hdc, screen_mode ? RGB(0, 200, 120) : RGB(160, 160, 160));
+        DrawTextW(hdc, screen_mode ? L"Screen: on" : L"Screen: off", -1, &screen_rect,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         SetTextColor(hdc, RGB(180, 180, 180));
         std::wstring contact_text;
@@ -1461,6 +1915,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
+        if (PtInRect(&screen_rect, pt)) {
+            toggle_screen_mode();
+            InvalidateRect(hwnd, NULL, TRUE);
+            return 0;
+        }
+
         if (PtInRect(&sidebar_toggle_rect, pt)) {
             sidebar_open = !sidebar_open;
 
@@ -1659,6 +2119,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return TRUE;
         }
 
+        if (PtInRect(&screen_rect, pt)) {
+            SetCursor(LoadCursor(nullptr, IDC_HAND));
+            return TRUE;
+        }
+
         if (PtInRect(&sidebar_toggle_rect, pt)) {
             SetCursor(LoadCursor(nullptr, IDC_HAND));
             return TRUE;
@@ -1709,6 +2174,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         break;
     }
 
+
+    case WM_TYST_SCREEN:
+        update_screen_labels();
+        return 0;
 
     case WM_TYST_NEW_PEER: {
         if (pending_peer_key.empty()) return 0;
@@ -1946,6 +2415,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
 	AddClipboardFormatListener(hwnd);
 
+    WNDCLASS lwc = {};
+    lwc.lpfnWndProc = LabelProc;
+    lwc.hInstance = hInstance;
+    lwc.lpszClassName = LABEL_CLASS;
+
+    RegisterClass(&lwc);
+
+    // idle until screen mode is switched on
+    screen_wake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    screen_thread_running = true;
+    std::thread screen_thread(screen_thread_main);
+
     MSG msg;
 
     // Loop.
@@ -1954,6 +2435,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         DispatchMessage(&msg);
     }
 
+    screen_thread_running = false;
+    SetEvent(screen_wake);
+    screen_thread.join();
 
     return 0;
 }
