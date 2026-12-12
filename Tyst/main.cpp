@@ -4,6 +4,7 @@
 #include <sodium.h>
 #include <vector>
 #include <wincrypt.h>
+#include <bcrypt.h>
 #include <map>
 #include <cstring>
 #include <CommCtrl.h>
@@ -20,6 +21,7 @@
 #include "resource.h"
 
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "Comctl32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -843,6 +845,331 @@ std::wstring fingerprint_from_key(const unsigned char* key) {
     return std::wstring(encoded.begin(), encoded.end());
 }
 
+#pragma region post_quantum
+// Quantum-safe keys. Each contact gets one long-term key made from two parts: the usual X25519
+// shared key and an ML-KEM-768 secret (from Windows, nothing to download). An attacker has to
+// break both. Messages look the same as before, only the key they are encrypted with is new.
+//
+// The one with the larger X25519 key starts: it makes the ML-KEM secret from the other's public
+// ML-KEM key, and attaches the ciphertext to its messages until it gets one back made with the
+// new key. Until then, and with contacts that can't do it, everything is as it was.
+
+const unsigned char CARD_MAGIC[8] = { 'T', 'Y', 'S', 'T', 'P', 'Q', '0', '1' }; // key + ML-KEM public key
+const unsigned char CT_MAGIC[8] = { 'T', 'Y', 'S', 'T', 'P', 'Q', '0', '2' };   // message + ML-KEM ciphertext
+const size_t PQ_PUBLIC = 1184;      // ML-KEM-768 public key
+const size_t PQ_CIPHERTEXT = 1088;
+const size_t PQ_SECRET = 32;
+const size_t PQ_BLOB_HEADER = 20;   // what Windows puts before a key
+
+struct PqPeer {
+    std::vector<unsigned char> ek;   // their ML-KEM public key
+    std::vector<unsigned char> key;  // the combined key, 32 bytes, once there is one
+    std::vector<unsigned char> ct;   // goes along with our messages until they answer
+    bool confirmed = false;          // we have seen a message from them made with the key
+};
+
+std::map<std::string, PqPeer> pq_peers;
+std::map<std::string, std::vector<unsigned char>> pending_cards; // from people not yet accepted
+std::recursive_mutex pq_mutex;
+
+BCRYPT_ALG_HANDLE pq_alg = nullptr;     // null if this Windows can't do ML-KEM
+BCRYPT_KEY_HANDLE pq_key = nullptr;
+std::vector<unsigned char> pq_seed;     // our private ML-KEM key
+std::vector<unsigned char> pq_public;
+std::vector<unsigned char> pq_header;
+bool pq_seed_is_new = false;
+
+// pq.bin: our private ML-KEM key and the state of every contact, protected like identity.bin
+void save_pq() {
+    std::vector<unsigned char> raw;
+    auto put = [&](const void* data, size_t size) {
+        raw.insert(raw.end(), (const unsigned char*)data, (const unsigned char*)data + size);
+    };
+
+    uint32_t magic = 0x51505954; // "TYPQ"
+    uint32_t version = 1;
+    uint16_t seed_size = (uint16_t)pq_seed.size();
+    put(&magic, 4);
+    put(&version, 4);
+    put(&seed_size, 2);
+    put(pq_seed.data(), seed_size);
+
+    std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+
+    uint32_t count = (uint32_t)pq_peers.size();
+    put(&count, 4);
+
+    for (auto& [peer, state] : pq_peers) {
+        uint8_t flags = (state.ek.size() == PQ_PUBLIC ? 1 : 0) | (state.key.size() == 32 ? 2 : 0) |
+            (state.ct.size() == PQ_CIPHERTEXT ? 4 : 0) | (state.confirmed ? 8 : 0);
+        put(peer.data(), crypto_box_PUBLICKEYBYTES);
+        put(&flags, 1);
+        if (flags & 1) put(state.ek.data(), PQ_PUBLIC);
+        if (flags & 2) put(state.key.data(), 32);
+        if (flags & 4) put(state.ct.data(), PQ_CIPHERTEXT);
+    }
+
+    DATA_BLOB input{ (DWORD)raw.size(), raw.data() };
+    DATA_BLOB output{};
+    if (!CryptProtectData(&input, NULL, NULL, NULL, NULL, 0, &output)) return;
+
+    FILE* f;
+    if (fopen_s(&f, "pq.bin", "wb") == 0) {
+        fwrite(output.pbData, 1, output.cbData, f);
+        fclose(f);
+    }
+    LocalFree(output.pbData);
+}
+
+void load_pq() {
+    FILE* f;
+    if (fopen_s(&f, "pq.bin", "rb") != 0) return;
+
+    fseek(f, 0, SEEK_END);
+    size_t size = ftell(f);
+    rewind(f);
+    std::vector<unsigned char> buffer(size);
+    if (size) fread(buffer.data(), 1, size, f);
+    fclose(f);
+    if (!size) return;
+
+    DATA_BLOB input{ (DWORD)buffer.size(), buffer.data() };
+    DATA_BLOB output{};
+    if (!CryptUnprotectData(&input, NULL, NULL, NULL, NULL, 0, &output)) return;
+
+    const unsigned char* data = output.pbData;
+    size_t left = output.cbData;
+    auto take = [&](void* to, size_t n) {
+        if (n > left) return false;
+        memcpy(to, data, n);
+        data += n;
+        left -= n;
+        return true;
+    };
+
+    std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+
+    uint32_t magic = 0, version = 0, count = 0;
+    uint16_t seed_size = 0;
+    std::vector<unsigned char> seed;
+    std::map<std::string, PqPeer> peers;
+
+    bool ok = take(&magic, 4) && take(&version, 4) && magic == 0x51505954 && version == 1 &&
+        take(&seed_size, 2) && seed_size <= left;
+
+    if (ok) {
+        seed.resize(seed_size);
+        ok = take(seed.data(), seed_size) && take(&count, 4);
+    }
+
+    for (uint32_t i = 0; ok && i < count; i++) {
+        unsigned char peer[crypto_box_PUBLICKEYBYTES];
+        uint8_t flags = 0;
+        PqPeer state;
+
+        ok = take(peer, sizeof peer) && take(&flags, 1);
+        if (ok && (flags & 1)) { state.ek.resize(PQ_PUBLIC); ok = take(state.ek.data(), PQ_PUBLIC); }
+        if (ok && (flags & 2)) { state.key.resize(32); ok = take(state.key.data(), 32); }
+        if (ok && (flags & 4)) { state.ct.resize(PQ_CIPHERTEXT); ok = take(state.ct.data(), PQ_CIPHERTEXT); }
+        state.confirmed = (flags & 8) != 0;
+        if (ok) peers[pubkey_to_string(peer)] = state;
+    }
+
+    if (ok) {
+        pq_seed = seed;
+        pq_peers = peers;
+    }
+    LocalFree(output.pbData);
+}
+
+// Opens Windows' ML-KEM and loads or makes our key. False if Windows can't do it.
+bool pq_init() {
+    if (BCryptOpenAlgorithmProvider(&pq_alg, BCRYPT_MLKEM_ALGORITHM, nullptr, 0) != 0) {
+        pq_alg = nullptr;
+        return false;
+    }
+
+    if (!pq_seed.empty() && BCryptImportKeyPair(pq_alg, nullptr, BCRYPT_MLKEM_PRIVATE_SEED_BLOB, &pq_key,
+        pq_seed.data(), (ULONG)pq_seed.size(), 0) != 0) pq_key = nullptr;
+
+    if (!pq_key) {
+        bool made = BCryptGenerateKeyPair(pq_alg, &pq_key, 0, 0) == 0 &&
+            BCryptSetProperty(pq_key, BCRYPT_PARAMETER_SET_NAME, (PUCHAR)BCRYPT_MLKEM_PARAMETER_SET_768,
+                sizeof(BCRYPT_MLKEM_PARAMETER_SET_768), 0) == 0 &&
+            BCryptFinalizeKeyPair(pq_key, 0) == 0;
+        ULONG size = 0;
+
+        made = made && BCryptExportKey(pq_key, nullptr, BCRYPT_MLKEM_PRIVATE_SEED_BLOB, nullptr, 0, &size, 0) == 0;
+        if (made) {
+            pq_seed.assign(size, 0);
+            made = BCryptExportKey(pq_key, nullptr, BCRYPT_MLKEM_PRIVATE_SEED_BLOB, pq_seed.data(), size, &size, 0) == 0;
+        }
+        if (!made) {
+            pq_key = nullptr;
+            pq_seed.clear();
+            BCryptCloseAlgorithmProvider(pq_alg, 0);
+            pq_alg = nullptr;
+            return false;
+        }
+        pq_seed_is_new = true;
+    }
+
+    ULONG size = 0;
+    std::vector<unsigned char> blob;
+    if (BCryptExportKey(pq_key, nullptr, BCRYPT_MLKEM_ENCAPSULATION_BLOB, nullptr, 0, &size, 0) == 0) {
+        blob.assign(size, 0);
+        if (BCryptExportKey(pq_key, nullptr, BCRYPT_MLKEM_ENCAPSULATION_BLOB, blob.data(), size, &size, 0) != 0)
+            blob.clear();
+    }
+
+    if (blob.size() != PQ_BLOB_HEADER + PQ_PUBLIC) {
+        pq_alg = nullptr;
+        return false;
+    }
+
+    pq_header.assign(blob.begin(), blob.begin() + PQ_BLOB_HEADER);
+    pq_public.assign(blob.begin() + PQ_BLOB_HEADER, blob.end());
+    return true;
+}
+
+bool pq_encapsulate(const std::vector<unsigned char>& their_public, std::vector<unsigned char>& ct,
+    unsigned char secret[PQ_SECRET]) {
+    if (!pq_alg || their_public.size() != PQ_PUBLIC) return false;
+
+    std::vector<unsigned char> blob = pq_header;
+    blob.insert(blob.end(), their_public.begin(), their_public.end());
+
+    BCRYPT_KEY_HANDLE key = nullptr;
+    if (BCryptImportKeyPair(pq_alg, nullptr, BCRYPT_MLKEM_ENCAPSULATION_BLOB, &key,
+        blob.data(), (ULONG)blob.size(), 0) != 0) return false;
+
+    ct.assign(PQ_CIPHERTEXT, 0);
+    ULONG secret_size = 0, ct_size = 0;
+    bool ok = BCryptEncapsulate(key, secret, PQ_SECRET, &secret_size, ct.data(), (ULONG)ct.size(), &ct_size, 0) == 0 &&
+        secret_size == PQ_SECRET && ct_size == PQ_CIPHERTEXT;
+
+    BCryptDestroyKey(key);
+    return ok;
+}
+
+bool pq_decapsulate(const unsigned char* ct, unsigned char secret[PQ_SECRET]) {
+    if (!pq_key) return false;
+
+    ULONG secret_size = 0;
+    return BCryptDecapsulate(pq_key, (PUCHAR)ct, (ULONG)PQ_CIPHERTEXT, secret, PQ_SECRET, &secret_size, 0) == 0 &&
+        secret_size == PQ_SECRET;
+}
+
+// X25519 and ML-KEM mixed, the same for both sides
+bool pq_combine(const std::string& peer, const unsigned char* secret, std::vector<unsigned char>& key) {
+    unsigned char shared[crypto_box_BEFORENMBYTES];
+    if (crypto_box_beforenm(shared, (const unsigned char*)peer.data(), MY_SECRET_KEY) != 0) return false;
+
+    std::string mine((const char*)MY_PUBLIC_KEY, crypto_box_PUBLICKEYBYTES);
+    const std::string& low = mine < peer ? mine : peer;
+    const std::string& high = mine < peer ? peer : mine;
+
+    static const char label[] = "Tyst hybrid key v1";
+    crypto_generichash_state state;
+    crypto_generichash_init(&state, nullptr, 0, 32);
+    crypto_generichash_update(&state, (const unsigned char*)label, sizeof label - 1);
+    crypto_generichash_update(&state, (const unsigned char*)low.data(), low.size());
+    crypto_generichash_update(&state, (const unsigned char*)high.data(), high.size());
+    crypto_generichash_update(&state, shared, sizeof shared);
+    crypto_generichash_update(&state, secret, PQ_SECRET);
+
+    key.assign(32, 0);
+    crypto_generichash_final(&state, key.data(), key.size());
+    sodium_memzero(shared, sizeof shared);
+    return true;
+}
+
+bool pq_starts_with(const std::string& peer) {
+    return memcmp(MY_PUBLIC_KEY, peer.data(), crypto_box_PUBLICKEYBYTES) > 0;
+}
+
+// If it is on us to start the key with this contact and we can, do it now
+void pq_prepare(const std::string& peer) {
+    std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+
+    auto it = pq_peers.find(peer);
+    if (!pq_alg || it == pq_peers.end()) return;
+
+    PqPeer& state = it->second;
+    if (!state.key.empty() || state.ek.size() != PQ_PUBLIC || !pq_starts_with(peer)) return;
+
+    unsigned char secret[PQ_SECRET];
+    std::vector<unsigned char> ct, key;
+    if (!pq_encapsulate(state.ek, ct, secret) || !pq_combine(peer, secret, key)) return;
+    sodium_memzero(secret, sizeof secret);
+
+    state.key = key;
+    state.ct = ct;
+    state.confirmed = false;
+    save_pq();
+}
+
+// A contact's ML-KEM public key. True if it was news.
+bool pq_learn_card(const std::string& peer, const std::vector<unsigned char>& ek) {
+    if (!pq_alg || ek.size() != PQ_PUBLIC) return false;
+    std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+
+    auto it = pq_peers.find(peer);
+    if (it != pq_peers.end() && (it->second.ek == ek || !it->second.key.empty())) return false; // never replaces a working key
+
+    pq_peers[peer].ek = ek;
+    save_pq();
+    return true;
+}
+
+// A key someone posted is used if they are accepted as a contact
+void pq_adopt_card(const std::string& peer) {
+    std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+
+    auto it = pending_cards.find(peer);
+    if (it == pending_cards.end()) return;
+
+    pq_learn_card(peer, it->second);
+    pending_cards.erase(it);
+}
+
+bool is_card(const std::vector<unsigned char>& data) {
+    return data.size() == crypto_box_PUBLICKEYBYTES + sizeof CARD_MAGIC + PQ_PUBLIC &&
+        memcmp(data.data() + crypto_box_PUBLICKEYBYTES, CARD_MAGIC, sizeof CARD_MAGIC) == 0;
+}
+
+std::string card_text(const std::string& peer, const unsigned char* ek) {
+    std::vector<unsigned char> card(peer.begin(), peer.end());
+    if (ek) {
+        card.insert(card.end(), CARD_MAGIC, CARD_MAGIC + sizeof CARD_MAGIC);
+        card.insert(card.end(), ek, ek + PQ_PUBLIC);
+    }
+    return PREFIX + base64_encode(card);
+}
+
+// What "Copy own public key" copies
+std::string own_card() {
+    return card_text(pubkey_to_string(MY_PUBLIC_KEY), pq_alg ? pq_public.data() : nullptr);
+}
+
+// A contact's key, with their ML-KEM key if we have it
+std::string peer_card(const std::string& peer) {
+    std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+    auto it = pq_peers.find(peer);
+    bool has = it != pq_peers.end() && it->second.ek.size() == PQ_PUBLIC;
+    return card_text(peer, has ? it->second.ek.data() : nullptr);
+}
+
+// Shown after a contact's code: nothing if they can't do it, "PQ" when it works
+std::wstring pq_tag(const std::string& peer) {
+    std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+    auto it = pq_peers.find(peer);
+    if (it == pq_peers.end() || (it->second.ek.empty() && it->second.key.empty())) return L"";
+    return !it->second.key.empty() && it->second.confirmed ? L" PQ" : L" PQ\u2026";
+}
+
+#pragma endregion
+
 // Encrypt plaintext --> base64 packet
 std::string encrypt_for(const std::string& key, const std::string& text) {
 
@@ -851,18 +1178,38 @@ std::string encrypt_for(const std::string& key, const std::string& text) {
     unsigned char nonce[crypto_box_NONCEBYTES];
     randombytes_buf(nonce, sizeof nonce);
 
+    // the combined key, if there is one, and the ciphertext it needs to go with
+    std::vector<unsigned char> hybrid, ct;
+    {
+        std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+        pq_prepare(key);
+
+        auto it = pq_peers.find(key);
+        if (it != pq_peers.end() && !it->second.key.empty()) {
+            hybrid = it->second.key;
+            if (!it->second.confirmed) ct = it->second.ct;
+        }
+    }
+
     std::vector<unsigned char> ciphertext(
         text.size() + crypto_box_MACBYTES
     );
 
-    if (crypto_box_easy(
-        ciphertext.data(),
-        (const unsigned char*)text.c_str(),
-        text.size(),
-        nonce,
-        receiver_pub,
-        MY_SECRET_KEY
-    ) != 0) return "";
+    int failed = hybrid.empty()
+        ? crypto_box_easy(
+            ciphertext.data(),
+            (const unsigned char*)text.c_str(),
+            text.size(),
+            nonce,
+            receiver_pub,
+            MY_SECRET_KEY)
+        : crypto_secretbox_easy(
+            ciphertext.data(),
+            (const unsigned char*)text.c_str(),
+            text.size(),
+            nonce,
+            hybrid.data());
+    if (failed) return "";
 
     std::vector<unsigned char> combined;
 
@@ -871,6 +1218,12 @@ std::string encrypt_for(const std::string& key, const std::string& text) {
         MY_PUBLIC_KEY,
         MY_PUBLIC_KEY + crypto_box_PUBLICKEYBYTES
     );
+
+    // how the other side makes the key, until they have answered
+    if (ct.size() == PQ_CIPHERTEXT) {
+        combined.insert(combined.end(), CT_MAGIC, CT_MAGIC + sizeof CT_MAGIC);
+        combined.insert(combined.end(), ct.begin(), ct.end());
+    }
 
     // nonce
     combined.insert(combined.end(),
@@ -903,39 +1256,88 @@ struct OpenedMessage {
     bool own = false;   // sent by us to peer
 };
 
-// Opens an encrypted block without changing any state
+// Opens an encrypted block. The only thing it can change is what we know about the key of a
+// contact: a new one from their first message, or that they have it.
 bool open_message(const std::string& block, OpenedMessage& out) {
     if (block.rfind(PREFIX, 0) != 0) return false;
 
     std::vector<unsigned char> data = base64_decode(block.substr(PREFIX.size()));
 
-    const size_t header = crypto_box_PUBLICKEYBYTES + crypto_box_NONCEBYTES;
+    // a message that carries the ML-KEM ciphertext has it before the nonce
+    const size_t key_size = crypto_box_PUBLICKEYBYTES;
+    bool carries = data.size() >= key_size + sizeof CT_MAGIC + PQ_CIPHERTEXT + crypto_box_NONCEBYTES + crypto_box_MACBYTES &&
+        memcmp(data.data() + key_size, CT_MAGIC, sizeof CT_MAGIC) == 0;
+    const size_t nonce_at = carries ? key_size + sizeof CT_MAGIC + PQ_CIPHERTEXT : key_size;
+    const size_t header = nonce_at + crypto_box_NONCEBYTES;
     if (data.size() < header + crypto_box_MACBYTES) return false;
 
-    const unsigned char* nonce = data.data() + crypto_box_PUBLICKEYBYTES;
+    const unsigned char* nonce = data.data() + nonce_at;
     std::string plain(data.size() - header - crypto_box_MACBYTES, '\0');
 
-    auto try_open = [&](const std::string& peer) {
-        if (crypto_box_open_easy(
-            (unsigned char*)plain.data(),
-            data.data() + header,
-            data.size() - header,
-            nonce,
-            (const unsigned char*)peer.data(),
-            MY_SECRET_KEY
-        ) != 0) return false;
+    auto open_secret = [&](const std::vector<unsigned char>& key) {
+        return key.size() == 32 && crypto_secretbox_open_easy(
+            (unsigned char*)plain.data(), data.data() + header, data.size() - header, nonce, key.data()) == 0;
+    };
 
+    auto open_box = [&](const std::string& peer) {
+        return crypto_box_open_easy(
+            (unsigned char*)plain.data(), data.data() + header, data.size() - header, nonce,
+            (const unsigned char*)peer.data(), MY_SECRET_KEY) == 0;
+    };
+
+    auto done = [&](const std::string& peer) {
         out.peer = peer;
         out.text = plain;
         return true;
     };
 
-    out.own = memcmp(data.data(), MY_PUBLIC_KEY, crypto_box_PUBLICKEYBYTES) == 0;
-    if (!out.own) return try_open(pubkey_to_string(data.data()));
+    std::lock_guard<std::recursive_mutex> lock(pq_mutex);
 
-    // Our own message: the shared key is the same both ways, so find who it was sent to
-    for (auto& [key, peer] : known_peers)
-        if (try_open(key)) return true;
+    out.own = memcmp(data.data(), MY_PUBLIC_KEY, key_size) == 0;
+
+    if (!out.own) {
+        std::string peer = pubkey_to_string(data.data());
+
+        if (carries) {
+            // they made the key and show how we get it
+            unsigned char secret[PQ_SECRET];
+            std::vector<unsigned char> key;
+
+            if (!pq_decapsulate(data.data() + key_size + sizeof CT_MAGIC, secret) ||
+                !pq_combine(peer, secret, key) || !open_secret(key)) return false;
+
+            sodium_memzero(secret, sizeof secret);
+
+            if (known_peers.count(peer)) {
+                PqPeer& state = pq_peers[peer];
+                if (state.key != key || !state.confirmed) {
+                    state.key = key;
+                    state.ct.clear();
+                    state.confirmed = true;
+                    save_pq();
+                }
+            }
+            return done(peer);
+        }
+
+        auto it = pq_peers.find(peer);
+        if (it != pq_peers.end() && open_secret(it->second.key)) {
+            if (!it->second.confirmed) {
+                it->second.confirmed = true; // they have the key
+                save_pq();
+            }
+            return done(peer);
+        }
+
+        return open_box(peer) ? done(peer) : false;
+    }
+
+    // Our own message: the key is the same both ways, so find who it was sent to
+    for (auto& [key, peer] : known_peers) {
+        auto it = pq_peers.find(key);
+        if (it != pq_peers.end() && open_secret(it->second.key)) return done(key);
+        if (!carries && open_box(key)) return done(key);
+    }
 
     return false;
 }
@@ -946,8 +1348,8 @@ DecryptResult decrypt_message(const std::string& text) {
     std::vector<unsigned char> data = base64_decode(encoded);
     if (data.empty()) return { DecryptResultType::Message, "[Invalid data]" };
 
-    // new id message
-    if (data.size() == crypto_box_PUBLICKEYBYTES) {
+    // new id message, with or without the ML-KEM key
+    if (data.size() == crypto_box_PUBLICKEYBYTES || is_card(data)) {
 
         // ignore own identity
         if (memcmp(data.data(), MY_PUBLIC_KEY, crypto_box_PUBLICKEYBYTES) == 0) {
@@ -959,10 +1361,20 @@ DecryptResult decrypt_message(const std::string& text) {
             crypto_box_PUBLICKEYBYTES
         );
 
+        std::vector<unsigned char> ek;
+        if (is_card(data)) ek.assign(data.end() - PQ_PUBLIC, data.end());
+
         // A bare key proves nothing about who posted it, so it never changes the recipient
         if (known_peers.count(key_str)) {
+            bool news = pq_learn_card(key_str, ek);
             return { DecryptResultType::Message,
-                "[Key of " + wstring_to_utf8(peer_display_name(key_str)) + ", already a contact]" };
+                "[Key of " + wstring_to_utf8(peer_display_name(key_str)) + ", already a contact" +
+                (news ? ", quantum-safe key added]" : "]") };
+        }
+
+        if (!ek.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(pq_mutex);
+            pending_cards[key_str] = ek;
         }
 
         request_new_peer(key_str);
@@ -2438,6 +2850,8 @@ bool ask_suggested_peer(HWND owner) {
     }
 
     if (!known) known_peers[key] = PeerInfo{ key, L"" };
+
+    if (!known) pq_adopt_card(key);
     set_active_peer(key);
     return true;
 }
@@ -2495,7 +2909,7 @@ bool is_only_encrypted(const std::wstring& wtext) {
         if (end == std::string::npos) end = text.size();
 
         std::vector<unsigned char> data = base64_decode(text.substr(pos + PREFIX.size(), end - pos - PREFIX.size()));
-        bool key = data.size() == crypto_box_PUBLICKEYBYTES;
+        bool key = data.size() == crypto_box_PUBLICKEYBYTES || is_card(data);
         bool message = data.size() > crypto_box_PUBLICKEYBYTES + crypto_box_NONCEBYTES + crypto_box_MACBYTES;
         if (!key && !message) return false;
 
@@ -3072,7 +3486,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             auto it = known_peers.find(active_peer_key);
             std::wstring name = it == known_peers.end() || it->second.nickname.empty()
                 ? L"Unnamed" : it->second.nickname;
-            std::wstring code = L"[" + fingerprint_from_key((const unsigned char*)active_peer_key.data()) + L"]";
+            std::wstring code = L"[" + fingerprint_from_key((const unsigned char*)active_peer_key.data()) + L"]" + pq_tag(active_peer_key);
 
             draw_contact(hdc, contact_rect, L"→ " + name, code, RGB(180, 180, 180), RGB(180, 180, 180));
         }
@@ -3239,7 +3653,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                     (const unsigned char*)key.data()
                 );
 
-                std::wstring fp_text = L"[" + fp + L"]";
+                std::wstring fp_text = L"[" + fp + L"]" + pq_tag(key);
 
                 // selected = highlighted
                 COLORREF name_color = key == active_peer_key ? RGB(0, 200, 120) : RGB(255, 255, 255);
@@ -3535,12 +3949,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         if (PtInRect(&copykey_rect, pt)) {
 
-            std::vector<unsigned char> key(
-                MY_PUBLIC_KEY,
-                MY_PUBLIC_KEY + crypto_box_PUBLICKEYBYTES
-            );
-
-            std::string encoded = PREFIX + base64_encode(key);
+            std::string encoded = own_card();
 
             internal_change = true;
             set_clipboard_text(utf8_to_wstring(encoded));
@@ -3595,12 +4004,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
                 if (PtInRect(&row, pt)) {
 
-                    std::vector<unsigned char> key_bytes(
-                        (unsigned char*)key.data(),
-                        (unsigned char*)key.data() + crypto_box_PUBLICKEYBYTES
-                    );
-
-                    std::string encoded = PREFIX + base64_encode(key_bytes);
+                    std::string encoded = peer_card(key);
 
                     internal_change = true;
                     set_clipboard_text(utf8_to_wstring(encoded));
@@ -3830,6 +4234,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         if (answer == IDOK) {
             known_peers[key] = PeerInfo{ key, L"" };
+            pq_adopt_card(key);
             save_peers();
             set_active_peer(key);
         }
@@ -3941,6 +4346,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         crypto_box_keypair(MY_PUBLIC_KEY, MY_SECRET_KEY);
         save_identity();
     }
+
+    // quantum-safe part, if this Windows has it
+    load_pq();
+    if (pq_init() && pq_seed_is_new) save_pq();
 
     instance_id = get_fingerprint();
 
