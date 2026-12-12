@@ -503,6 +503,20 @@
         </section>
 
         <section>
+            <h2>Safe from quantum computers too</h2>
+            <div class="text">
+                <p>Tyst mixes the usual key with ML-KEM, a newer kind of key that quantum computers are not known to
+                    break. Someone who records your messages today can't open them later with one, unless they break
+                    both keys.</p>
+                <p>You do the same as before: send each other your key once. It's longer now, about 1,600 characters,
+                    and still fits in one message. When it works, <strong>PQ</strong> shows next to your friend's
+                    name.</p>
+                <p class="small">It needs a recent version of Windows 11. On older ones, and with friends on an older
+                    Tyst, it works as before.</p>
+            </div>
+        </section>
+
+        <section>
             <h2>Know the limits</h2>
             <ul class="text">
                 <li><strong>It's experimental.</strong> Don't use it for anything sensitive.</li>
@@ -512,7 +526,8 @@
                 <li><strong>It doesn't cover the app's Send button.</strong> That sends normal text. Use Enter, and
                     check that the note above the text box is green.</li>
                 <li><strong>It doesn't hide who you write to,</strong> or when. Only what you write.</li>
-                <li><strong>It can't protect you from malware</strong> on your own computer.</li>
+                <li><strong>It can't protect you from malware</strong> on your own computer. Anyone who gets your key
+                    files can read your old messages too.</li>
             </ul>
         </section>
 
@@ -703,7 +718,7 @@
         const input = document.getElementById("input");
         const screenSwitch = document.getElementById("screen");
         const note = document.getElementById("note");
-        const NAME = "Friend", FRIEND_CODE = "ESLCmr", OWN_CODE = "C5xf7b"; // the same as in preview.png
+        const NAME = "Friend", FRIEND_CODE = "Bjfqb5", OWN_CODE = "Wb5p0E"; // the same as in preview.png
         const FRIEND = false, YOU = true;
         document.getElementById("friend").textContent = NAME;
 
