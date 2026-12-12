@@ -4,16 +4,15 @@
 
 Encrypted messaging through your clipboard.
 
-<br>
+<img width="460" height="215" alt="The Tyst window with the selected contact, the switches and the contact list" src="images/window.png" />
 
-<img width="269" height="168" src="https://github.com/user-attachments/assets/6cb794a7-8153-4016-b9a2-7c54ef397bde" />
-<img width="269" height="163" src="https://github.com/user-attachments/assets/f7830ecb-fc27-4ea5-8dfc-b25250fb549c" />
-<br>
-<img width="460" height="161" alt="image" src="https://github.com/user-attachments/assets/a33dd0f4-d4af-4263-956f-8d795534cb84" />
+What the chat app gets:
 
-<br>
+<img width="660" height="500" alt="A chat where every message is encrypted text starting with SHHH#:" src="images/chat-encrypted.png" />
 
-<img width="667" height="280" src="https://github.com/user-attachments/assets/eb12cf2c-d564-4ba0-9914-b7b36b4c8e0a" />
+What you see with Screen mode and Encrypt on Enter on:
+
+<img width="660" height="500" alt="The same chat with the decrypted messages on top, and a note saying who Enter encrypts to" src="images/chat-screen-mode.png" />
 
 ---
 
