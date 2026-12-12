@@ -81,6 +81,8 @@ The `Box` slider sets how solid the box around the text is. The text itself alwa
 
 Text in red was not encrypted. Anything typed before or after a pasted `SHHH#:` block is sent as normal text.
 
+With `Encrypt on Enter` on, you can write in the chat as usual and press Enter. Tyst encrypts the whole text box, checks that only the encrypted text is in it, and then sends it. If the check fails, nothing is sent. It only works in chats where Tyst can read a message on screen, and a green note above the text box shows who Enter encrypts to. A red note means Enter sends normal text. **Only a green note means Enter encrypts.** The app's own send button always sends normal text.
+
 If you copy text while no contact is selected, Tyst asks whether to encrypt to the person whose messages are on screen.
 
 It needs the app to expose its text to Windows and to show the whole message. Where that doesn't work, copy the message instead.

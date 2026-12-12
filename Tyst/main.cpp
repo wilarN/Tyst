@@ -1419,10 +1419,10 @@ public:
 
 bool is_own_window(HWND hwnd);
 
-// The box being typed in, if there may be messages in the same window
-ComposeBox find_compose_box(IUIAutomation* uia, HWND app, const std::vector<ScreenHit>& hits) {
+// The text box being typed in, if any
+ComposeBox find_compose_box(IUIAutomation* uia, HWND app) {
     ComposeBox box;
-    if (hits.empty() || GetForegroundWindow() != app) return box;
+    if (GetForegroundWindow() != app) return box;
 
     ComPtr<IUIAutomationElement> element;
     ComPtr<IUIAutomationTextPattern> text;
@@ -1504,7 +1504,7 @@ void screen_thread_main() {
             for (auto& hit : hits) hit.tyst_in_front = tyst_in_front;
 
             ComposeBox compose;
-            if (enter_mode && hwnd) compose = find_compose_box(reader.automation(), hwnd, hits);
+            if (enter_mode && hwnd) compose = find_compose_box(reader.automation(), hwnd);
 
             if (hits != published || !(compose == published_compose)) {
                 published = hits;
@@ -2656,6 +2656,12 @@ void release_enter() {
     enter_claimed = false;
 }
 
+// Message boxes are at the bottom of a window. Leaves out search boxes and text editors.
+bool looks_like_message_box(const ComposeBox& box) {
+    RECT window;
+    return GetWindowRect(box.app, &window) && box.rect.top > (window.top + window.bottom) / 2;
+}
+
 void update_enter_key() {
     if (enter_sending) return; // keep it claimed until the message is out
 
@@ -2665,15 +2671,16 @@ void update_enter_key() {
         box = screen_compose;
     }
 
-    if (box.app && !is_below_message(box)) box = {};
-
     bool others = false;
-    enter_peer = box.app ? find_screen_peer(box.app, others, true) : "";
+    enter_peer = box.app && is_below_message(box) ? find_screen_peer(box.app, others, true) : "";
     enter_app = box.app;
 
     if (enter_peer.empty() || enter_peer == declined_peer_key) {
         release_enter();
-        if (enter_badge) ShowWindow(enter_badge, SW_HIDE);
+
+        // say so, or a missing green note is easily overlooked
+        if (box.app && looks_like_message_box(box)) show_enter_badge(box, L"Enter is NOT encrypted", true);
+        else if (enter_badge) ShowWindow(enter_badge, SW_HIDE);
         return;
     }
 
