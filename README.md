@@ -108,7 +108,7 @@ It needs the app to expose its text to Windows and to show the whole message. Wh
 
 | File              | SHA256                                                             |
 | ----------------- | ------------------------------------------------------------------ |
-| Tyst.exe (v0.1.3) | `E206F8BCC29DE043A724BB214DA7307CE87523480A4260E1FEC5C5DDE9B03AC8` |
+| Tyst.exe (v0.1.4) | `92E2B52B903075C3A86E6C2CC059A2C5911EA974155194DAD4AE22399397F4CD` |
 
 ```powershell
 Get-FileHash .\Tyst.exe -Algorithm SHA256
