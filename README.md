@@ -1,4 +1,4 @@
-# Tyst
+<h1><a href="https://wilarn.github.io/Tyst/"><img alt="Tyst" src="images/banner.png" /></a></h1>
 
 ### Silent, zero-friction encrypted messaging
 
