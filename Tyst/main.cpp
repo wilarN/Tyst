@@ -117,9 +117,18 @@ struct ScreenHit {
     RECT rect;          // where the text is on screen
     RECT window;        // the window it belongs to, labels never extend past it
     std::wstring text;
+    HWND app = nullptr;
+    bool tyst_in_front = false; // labels must go below Tyst's own window
+
+    // colors of the original text, if the app reports them
+    bool has_colors = false;
+    COLORREF back = 0;
+    COLORREF fore = 0;
 
     bool operator==(const ScreenHit& o) const {
-        return EqualRect(&rect, &o.rect) && EqualRect(&window, &o.window) && text == o.text;
+        return EqualRect(&rect, &o.rect) && EqualRect(&window, &o.window) && text == o.text &&
+            app == o.app && tyst_in_front == o.tyst_in_front &&
+            has_colors == o.has_colors && back == o.back && fore == o.fore;
     }
 };
 
@@ -133,8 +142,8 @@ std::vector<ScreenHit> screen_hits; // guarded by screen_mutex
 // Screen text already decrypted, so scrolling doesn't decrypt it again. UI thread only.
 struct ScreenText {
     bool opened = false;
+    bool unknown = false; // from someone who is not a contact
     std::wstring text;
-    COLORREF color = 0;
 };
 
 const size_t MAX_SCREEN_TEXTS = 200;
@@ -146,6 +155,11 @@ RECT toggle_rect = { 150, 55, 200, 75 };
 RECT status_rect = { 40, 50, 140, 80 };
 RECT screen_rect = { 145, 52, 250, 74 };
 RECT copykey_rect = { 20, 110, 240, 140 };
+RECT slider_rect = { 60, 148, 195, 176 };
+const int WINDOW_HEIGHT = 190;
+
+int box_opacity = 100; // percent, of the label box around the text
+bool slider_dragging = false;
 RECT sidebar_toggle_rect = { 210, 10, 250, 40 };
 
 std::string editing_key;
@@ -169,7 +183,7 @@ std::string pubkey_to_string(const unsigned char* key) {
 }
 
 void clamp_sidebar_scroll() {
-    int visible_height = 160; // wnd height
+    int visible_height = WINDOW_HEIGHT;
     int max_scroll = max(0, sidebar_content_height - visible_height + 10);
 
     if (sidebar_scroll < 0)
@@ -483,6 +497,24 @@ void save_peers() {
     fclose(f);
 
     LocalFree(output.pbData);
+}
+
+void save_settings() {
+    FILE* f;
+    if (fopen_s(&f, "settings.txt", "w") != 0) return;
+
+    fprintf(f, "box_opacity=%d\n", box_opacity);
+    fclose(f);
+}
+
+void load_settings() {
+    FILE* f;
+    if (fopen_s(&f, "settings.txt", "r") != 0) return;
+
+    int value;
+    if (fscanf_s(f, "box_opacity=%d", &value) == 1)
+        box_opacity = max(0, min(100, value));
+    fclose(f);
 }
 
 void load_peers() {
@@ -1066,9 +1098,10 @@ void update_window_region(HWND hwnd, int width, int height) {
 //
 // Finds encrypted messages in the active window through UI Automation, the interface
 // screen readers use, and draws the decrypted text over them. It is read-only: no hooks,
-// no injection, no screenshots, no input is sent. The search runs on Windows' side, so
+// no injection, no screenshots. The only input passed on is scrolling over a label. The search runs on Windows' side, so
 // Tyst only ever receives text that contains PREFIX.
 
+const wchar_t LABEL_CLASS[] = L"TystLabel";
 const size_t MAX_SCREEN_LABELS = 50;
 const DWORD SCREEN_TRACK_MS = 60;   // follow scrolling
 const DWORD SCREEN_SEARCH_MS = 500; // look for new messages
@@ -1079,7 +1112,12 @@ class ScreenReader {
     ComPtr<IUIAutomation> uia;
     ComPtr<IUIAutomationCondition> condition;
     ComPtr<IUIAutomationCacheRequest> cache;
-    std::vector<ComPtr<IUIAutomationElement>> elements;
+    struct Found {
+        ComPtr<IUIAutomationElement> element;
+        bool colors_read = false;
+        ScreenHit colors;
+    };
+    std::vector<Found> elements;
 
 public:
     bool init() {
@@ -1129,8 +1167,38 @@ public:
         for (int i = 0; i < count; i++) {
             ComPtr<IUIAutomationElement> element;
             if (SUCCEEDED(found->GetElement(i, &element)) && element)
-                elements.push_back(element);
+                elements.push_back({ element });
         }
+    }
+
+    // Ask the app for the colors of the text. This reads no pixels.
+    static void read_colors(IUIAutomationElement* element, ScreenHit& hit) {
+        ComPtr<IUIAutomationTextPattern> pattern;
+        ComPtr<IUIAutomationTextChildPattern> child;
+        ComPtr<IUIAutomationTextRange> range;
+
+        if (SUCCEEDED(element->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&pattern))) && pattern)
+            pattern->get_DocumentRange(&range);
+        else if (SUCCEEDED(element->GetCurrentPatternAs(UIA_TextChildPatternId, IID_PPV_ARGS(&child))) && child)
+            child->get_TextRange(&range);
+
+        if (!range) return;
+
+        VARIANT back, fore;
+        VariantInit(&back);
+        VariantInit(&fore);
+        range->GetAttributeValue(UIA_BackgroundColorAttributeId, &back);
+        range->GetAttributeValue(UIA_ForegroundColorAttributeId, &fore);
+
+        // anything else means mixed or not supported
+        if (back.vt == VT_I4 && fore.vt == VT_I4) {
+            hit.has_colors = true;
+            hit.back = (COLORREF)back.lVal & 0xFFFFFF;
+            hit.fore = (COLORREF)fore.lVal & 0xFFFFFF;
+        }
+
+        VariantClear(&back);
+        VariantClear(&fore);
     }
 
     // Fast: re-read only what search found. Anything that is gone drops out.
@@ -1140,11 +1208,11 @@ public:
         RECT window{};
         if (elements.empty() || !GetWindowRect(hwnd, &window)) return hits;
 
-        for (auto& element : elements) {
+        for (auto& found : elements) {
             if (hits.size() >= MAX_SCREEN_LABELS) break;
 
             ComPtr<IUIAutomationElement> fresh;
-            if (FAILED(element->BuildUpdatedCache(cache.Get(), &fresh)) || !fresh) continue;
+            if (FAILED(found.element->BuildUpdatedCache(cache.Get(), &fresh)) || !fresh) continue;
 
             BOOL offscreen = TRUE;
             ScreenHit hit{};
@@ -1160,6 +1228,17 @@ public:
             hit.window = window;
             hit.text.assign(name, SysStringLen(name));
             SysFreeString(name);
+
+            // once per search is enough
+            if (!found.colors_read) {
+                read_colors(found.element.Get(), found.colors);
+                found.colors_read = true;
+            }
+
+            hit.app = hwnd;
+            hit.has_colors = found.colors.has_colors;
+            hit.back = found.colors.back;
+            hit.fore = found.colors.fore;
             hits.push_back(std::move(hit));
         }
 
@@ -1167,14 +1246,18 @@ public:
     }
 };
 
-// The active window, unless it is Tyst itself or it blocks screen capture
-HWND get_readable_window() {
-    HWND hwnd = GetForegroundWindow();
-    if (!hwnd || IsIconic(hwnd)) return nullptr;
-
+bool is_own_window(HWND hwnd) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == GetCurrentProcessId()) return nullptr;
+    return pid == GetCurrentProcessId();
+}
+
+// The active window, unless it blocks screen capture. While Tyst itself is active, because
+// text in a label is being selected or a setting changed, that is still the previous window.
+HWND get_readable_window(HWND previous) {
+    HWND hwnd = GetForegroundWindow();
+    if (hwnd && is_own_window(hwnd)) hwnd = previous;
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return nullptr;
 
     DWORD affinity = WDA_NONE;
     if (GetWindowDisplayAffinity(hwnd, &affinity) && affinity != WDA_NONE) return nullptr;
@@ -1203,7 +1286,7 @@ void screen_thread_main() {
                 continue;
             }
 
-            HWND hwnd = get_readable_window();
+            HWND hwnd = get_readable_window(last_window);
 
             if (hwnd != last_window) {
                 reader.clear();
@@ -1222,7 +1305,13 @@ void screen_thread_main() {
 
             std::vector<ScreenHit> hits;
             if (hwnd) hits = reader.read(hwnd);
-            if (GetForegroundWindow() != hwnd) hits.clear();
+            if (get_readable_window(last_window) != hwnd) hits.clear();
+
+            HWND front = GetForegroundWindow();
+            wchar_t front_class[32] = L"";
+            if (front) GetClassNameW(front, front_class, 32);
+            bool tyst_in_front = front && is_own_window(front) && wcscmp(front_class, LABEL_CLASS) != 0;
+            for (auto& hit : hits) hit.tyst_in_front = tyst_in_front;
 
             if (hits != published) {
                 published = hits;
@@ -1245,15 +1334,15 @@ void screen_thread_main() {
 struct ScreenLabel {
     RECT rect{};
     RECT window{};
+    HWND app = nullptr;
     std::wstring text;
     COLORREF color = 0;
+    COLORREF back = 0;
 
     // Where the label is drawn relative to rect. Glides to zero.
     double offset_x = 0, offset_y = 0;
     double speed_x = 0, speed_y = 0; // pixels per second
 };
-
-const wchar_t LABEL_CLASS[] = L"TystLabel";
 
 // Grow labels a little past the text, so rounded corners don't uncover it
 const int LABEL_GROW_X = 5;
@@ -1272,7 +1361,7 @@ std::vector<HWND> label_windows;            // reused between updates
 std::map<HWND, ScreenLabel> screen_labels;  // what each visible label shows
 
 // Replaces every block we can open with its text. False if there are none.
-bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, COLORREF& color) {
+bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, bool& unknown) {
     static const char* BLOCK_CHARS =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -1281,7 +1370,7 @@ bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, COLORREF&
     bool opened_any = false;
     size_t pos = 0;
 
-    color = RGB(235, 235, 240);
+    unknown = false;
 
     while (true) {
         size_t start = text.find(PREFIX, pos);
@@ -1306,7 +1395,7 @@ bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, COLORREF&
             }
             else {
                 result += "Unknown sender " + name + ": ";
-                color = RGB(255, 170, 60);
+                unknown = true;
             }
 
             result += opened.text;
@@ -1331,8 +1420,12 @@ const ScreenText& get_screen_text(const std::wstring& text) {
     if (screen_texts.size() >= MAX_SCREEN_TEXTS) screen_texts.clear();
 
     ScreenText& entry = screen_texts[text];
-    entry.opened = decrypt_screen_text(text, entry.text, entry.color);
+    entry.opened = decrypt_screen_text(text, entry.text, entry.unknown);
     return entry;
+}
+
+int brightness(COLORREF c) {
+    return (GetRValue(c) * 299 + GetGValue(c) * 587 + GetBValue(c) * 114) / 1000;
 }
 
 std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits) {
@@ -1355,7 +1448,17 @@ std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits)
 
         ScreenLabel label;
         label.text = decrypted.text;
-        label.color = decrypted.color;
+        label.app = hits[i].app;
+
+        // look like the original message, or Tyst's own colors if the app doesn't report them
+        label.back = hits[i].has_colors ? hits[i].back : RGB(36, 30, 52);
+        label.color = hits[i].has_colors ? hits[i].fore : RGB(235, 235, 240);
+
+        bool dark = brightness(label.back) < 128;
+        if (decrypted.unknown)
+            label.color = dark ? RGB(255, 170, 60) : RGB(170, 70, 0);
+        else if (std::abs(brightness(label.color) - brightness(label.back)) < 60)
+            label.color = dark ? RGB(235, 235, 240) : RGB(20, 20, 20);
         label.rect = hits[i].rect;
         InflateRect(&label.rect, LABEL_GROW_X, LABEL_GROW_Y);
         label.window = hits[i].window;
@@ -1365,34 +1468,130 @@ std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits)
     return labels;
 }
 
-void draw_label_text(HDC hdc, const ScreenLabel& label, RECT area, int dpi) {
-    const UINT format = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+// Text layout. DrawText can't tell where each character ends up, and selecting needs that.
 
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, label.color);
+struct LabelLine {
+    int start = 0;
+    int length = 0;
+    RECT rect{};
+};
 
-    // largest size that fits over the original text
+struct LabelLayout {
+    int font_height = 0;
+    std::vector<LabelLine> lines;
+};
+
+std::map<HWND, LabelLayout> label_layouts;
+
+// Selected characters, from select_anchor to select_end in either direction
+HWND selected_label = nullptr;
+int select_anchor = 0;
+int select_end = 0;
+bool selecting = false;
+
+std::vector<LabelLine> wrap_text(HDC hdc, const std::wstring& text, int width) {
+    std::vector<LabelLine> lines;
+    int size = (int)text.size();
+    int pos = 0;
+
+    while (pos <= size) {
+        int end = (int)text.find(L'\n', pos);
+        if (end < 0) end = size;
+        int next = end + 1;
+        if (end > pos && text[end - 1] == L'\r') end--;
+
+        do {
+            int fit = 0;
+            SIZE extent;
+            GetTextExtentExPointW(hdc, text.c_str() + pos, end - pos, width, &fit, nullptr, &extent);
+
+            int length = end - pos;
+            int skip = 0;
+
+            if (fit < length) {
+                // break after the last space that fits, or inside a long word
+                length = max(fit, 1);
+                int space = length;
+                while (space > 0 && text[pos + space] != L' ') space--;
+
+                if (space > 0) {
+                    length = space;
+                    skip = 1;
+                }
+                else if (IS_HIGH_SURROGATE(text[pos + length - 1])) {
+                    length += length > 1 ? -1 : 1; // keep emoji whole
+                }
+            }
+
+            LabelLine line;
+            line.start = pos;
+            line.length = length;
+            lines.push_back(line);
+            pos += length + skip;
+        } while (pos < end);
+
+        pos = next;
+    }
+
+    return lines;
+}
+
+int text_width(HDC hdc, const std::wstring& text, int start, int length) {
+    SIZE extent{};
+    GetTextExtentPoint32W(hdc, text.c_str() + start, length, &extent);
+    return extent.cx;
+}
+
+// Finds the largest font that fits and centers the lines vertically
+LabelLayout layout_label(HDC hdc, const std::wstring& text, const RECT& area, int dpi) {
+    LabelLayout layout;
+
     for (int size = 16; size >= 10; size--) {
-        HFONT font = create_overlay_font(MulDiv(size, dpi, 96));
+        layout.font_height = MulDiv(size, dpi, 96);
+
+        HFONT font = create_overlay_font(layout.font_height);
         HFONT old = (HFONT)SelectObject(hdc, font);
 
-        RECT needed = area;
-        DrawTextW(hdc, label.text.c_str(), -1, &needed, format | DT_CALCRECT);
+        TEXTMETRIC metrics;
+        GetTextMetrics(hdc, &metrics);
 
-        bool fits = needed.bottom <= area.bottom && needed.right <= area.right;
+        layout.lines = wrap_text(hdc, text, area.right - area.left);
+
+        int available = area.bottom - area.top;
+        int needed = (int)layout.lines.size() * metrics.tmHeight;
+        bool fits = needed <= available;
+
         if (fits || size == 10) {
-            if (fits) OffsetRect(&area, 0, (area.bottom - needed.bottom) / 2); // center vertically
-            DrawTextW(hdc, label.text.c_str(), -1, &area, format | DT_END_ELLIPSIS);
+            if (!fits)
+                layout.lines.resize(max(1, min((int)layout.lines.size(), available / (int)metrics.tmHeight)));
+
+            int y = area.top + (fits ? (available - needed) / 2 : 0);
+            for (auto& line : layout.lines) {
+                line.rect = { area.left, y,
+                    area.left + text_width(hdc, text, line.start, line.length), y + metrics.tmHeight };
+                y += metrics.tmHeight;
+            }
         }
 
         SelectObject(hdc, old);
         DeleteObject(font);
         if (fits) break;
     }
+
+    return layout;
 }
 
-// Draws the label into a bitmap with per-pixel transparency. Window regions can only cut
-// hard, jagged corners, this gives smooth ones.
+// How much of a pixel is inside a rounded rectangle, 0 to 1. Gives smooth corners.
+float rounded_coverage(int x, int y, const RECT& r, float radius) {
+    float dx = max(r.left + radius - (x + 0.5f), (x + 0.5f) - (r.right - radius));
+    float dy = max(r.top + radius - (y + 0.5f), (y + 0.5f) - (r.bottom - radius));
+    if (dx <= 0 || dy <= 0) return 1.0f;
+
+    return min(1.0f, max(0.0f, radius - std::sqrt(dx * dx + dy * dy) + 0.5f));
+}
+
+// Draws the label into a bitmap with per-pixel transparency. The box uses box_opacity, the
+// text always has a solid background so the encrypted text can't show through it.
 void render_label(HWND hwnd, const ScreenLabel& label) {
     int width = label.rect.right - label.rect.left;
     int height = label.rect.bottom - label.rect.top;
@@ -1414,31 +1613,79 @@ void render_label(HWND hwnd, const ScreenLabel& label) {
     HBITMAP old_bitmap = (HBITMAP)SelectObject(hdc, bitmap);
 
     RECT all = { 0, 0, width, height };
-    HBRUSH bg = CreateSolidBrush(RGB(36, 30, 52));
+    HBRUSH bg = CreateSolidBrush(label.back);
     FillRect(hdc, &all, bg);
     DeleteObject(bg);
 
     // start the text where the original starts
     RECT area = all;
     InflateRect(&area, -(LABEL_GROW_X + 2), -LABEL_GROW_Y);
-    draw_label_text(hdc, label, area, dpi);
+
+    LabelLayout& layout = label_layouts[hwnd];
+    layout = layout_label(hdc, label.text, area, dpi);
+
+    HFONT font = create_overlay_font(layout.font_height);
+    HFONT old_font = (HFONT)SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+
+    int select_from = hwnd == selected_label ? min(select_anchor, select_end) : 0;
+    int select_to = hwnd == selected_label ? max(select_anchor, select_end) : 0;
+
+    for (auto& line : layout.lines) {
+        const wchar_t* text = label.text.c_str() + line.start;
+
+        SetTextColor(hdc, label.color);
+        TextOutW(hdc, line.rect.left, line.rect.top, text, line.length);
+
+        int from = max(select_from - line.start, 0);
+        int to = min(select_to - line.start, line.length);
+        if (from >= to) continue;
+
+        RECT marked = line.rect;
+        marked.right = marked.left + text_width(hdc, label.text, line.start, to);
+        marked.left += text_width(hdc, label.text, line.start, from);
+
+        HBRUSH highlight = CreateSolidBrush(RGB(0, 103, 192));
+        FillRect(hdc, &marked, highlight);
+        DeleteObject(highlight);
+
+        SaveDC(hdc);
+        IntersectClipRect(hdc, marked.left, marked.top, marked.right, marked.bottom);
+        SetTextColor(hdc, RGB(255, 255, 255));
+        TextOutW(hdc, line.rect.left, line.rect.top, text, line.length);
+        RestoreDC(hdc, -1);
+    }
+
+    SelectObject(hdc, old_font);
+    DeleteObject(font);
     GdiFlush();
 
-    // fade out pixels by how far they are outside the rounded shape
+    std::vector<float> opacity((size_t)width * height, box_opacity / 100.0f);
+
+    for (auto& line : layout.lines) {
+        if (!line.length) continue;
+
+        RECT solid = line.rect, inside;
+        InflateRect(&solid, 4, 1);
+        IntersectRect(&inside, &solid, &all);
+
+        for (int y = inside.top; y < inside.bottom; y++)
+            for (int x = inside.left; x < inside.right; x++) {
+                float& o = opacity[(size_t)y * width + x];
+                o = max(o, rounded_coverage(x, y, solid, 4.0f));
+            }
+    }
+
     float radius = min((float)MulDiv(LABEL_RADIUS, dpi, 96), min(width, height) / 2.0f);
 
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
-            float dx = max(radius - (x + 0.5f), (x + 0.5f) - (width - radius));
-            float dy = max(radius - (y + 0.5f), (y + 0.5f) - (height - radius));
+            size_t i = (size_t)y * width + x;
+            float alpha = opacity[i] * rounded_coverage(x, y, all, radius);
 
-            float coverage = 1.0f;
-            if (dx > 0 && dy > 0)
-                coverage = min(1.0f, max(0.0f, radius - std::sqrt(dx * dx + dy * dy) + 0.5f));
-
-            BYTE* p = pixels + ((size_t)y * width + x) * 4;
-            for (int c = 0; c < 3; c++) p[c] = (BYTE)(p[c] * coverage + 0.5f);
-            p[3] = (BYTE)(255 * coverage + 0.5f);
+            BYTE* p = pixels + i * 4;
+            for (int c = 0; c < 3; c++) p[c] = (BYTE)(p[c] * alpha + 0.5f);
+            p[3] = (BYTE)(255 * alpha + 0.5f);
         }
     }
 
@@ -1450,6 +1697,191 @@ void render_label(HWND hwnd, const ScreenLabel& label) {
     SelectObject(hdc, old_bitmap);
     DeleteDC(hdc);
     DeleteObject(bitmap);
+}
+
+void redraw_label(HWND hwnd) {
+    auto it = screen_labels.find(hwnd);
+    if (it != screen_labels.end()) render_label(hwnd, it->second);
+}
+
+void set_box_opacity(int percent) {
+    box_opacity = max(0, min(100, percent));
+    for (auto& [hwnd, label] : screen_labels) render_label(hwnd, label);
+}
+
+// Selecting and copying
+
+// Index of the character boundary closest to a point in the label
+int label_char_at(HWND hwnd, int x, int y) {
+    auto label = screen_labels.find(hwnd);
+    if (label == screen_labels.end()) return 0;
+
+    const LabelLayout& layout = label_layouts[hwnd];
+    if (layout.lines.empty()) return 0;
+
+    const LabelLine* line = &layout.lines.back();
+    for (auto& candidate : layout.lines) {
+        if (y < candidate.rect.bottom) {
+            line = &candidate;
+            break;
+        }
+    }
+
+    const std::wstring& text = label->second.text;
+    HDC hdc = CreateCompatibleDC(nullptr);
+    HFONT font = create_overlay_font(layout.font_height);
+    HFONT old = (HFONT)SelectObject(hdc, font);
+
+    int best = 0;
+    int previous = 0;
+    for (int i = 1; i <= line->length; i++) {
+        if (i < line->length && IS_LOW_SURROGATE(text[line->start + i])) continue;
+
+        int edge = text_width(hdc, text, line->start, i);
+        if (x - line->rect.left < (previous + edge) / 2) break;
+        best = i;
+        previous = edge;
+    }
+
+    SelectObject(hdc, old);
+    DeleteObject(font);
+    DeleteDC(hdc);
+
+    return line->start + best;
+}
+
+void clear_label_selection() {
+    HWND hwnd = selected_label;
+    selected_label = nullptr;
+    selecting = false;
+    select_anchor = select_end = 0;
+
+    if (hwnd) redraw_label(hwnd);
+}
+
+// Hands the keyboard back to the app the label belongs to
+void leave_label(HWND hwnd) {
+    auto it = screen_labels.find(hwnd);
+    if (GetForegroundWindow() == hwnd && it != screen_labels.end() && IsWindow(it->second.app))
+        SetForegroundWindow(it->second.app);
+
+    if (hwnd == selected_label) clear_label_selection();
+}
+
+void copy_label_selection() {
+    auto it = screen_labels.find(selected_label);
+    if (it == screen_labels.end() || select_anchor == select_end) return;
+
+    int from = min(select_anchor, select_end);
+    int to = max(select_anchor, select_end);
+
+    internal_change = true; // copy as it is, don't encrypt it
+    set_clipboard_text(it->second.text.substr(from, to - from));
+}
+
+// Labels cover the app, so pass scrolling on to whatever is underneath
+void forward_scroll(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto it = screen_labels.find(hwnd);
+    if (it == screen_labels.end() || !IsWindow(it->second.app)) return;
+
+    HWND target = it->second.app;
+    POINT screen = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+
+    while (true) {
+        POINT pt = screen;
+        ScreenToClient(target, &pt);
+        HWND child = ChildWindowFromPointEx(target, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+        if (!child || child == target) break;
+        target = child;
+    }
+
+    PostMessage(target, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK LabelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    int x = (short)LOWORD(lParam);
+    int y = (short)HIWORD(lParam);
+
+    switch (msg) {
+    case WM_SETCURSOR:
+        SetCursor(LoadCursor(nullptr, IDC_IBEAM));
+        return TRUE;
+
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+        forward_scroll(hwnd, msg, wParam, lParam);
+        return 0;
+
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        clear_label_selection();
+
+        // take the keyboard, so Ctrl+C comes here
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+
+        selected_label = hwnd;
+
+        if (msg == WM_LBUTTONDBLCLK) {
+            select_anchor = 0;
+            select_end = (int)screen_labels[hwnd].text.size();
+        }
+        else {
+            select_anchor = select_end = label_char_at(hwnd, x, y);
+            selecting = true;
+            SetCapture(hwnd);
+        }
+
+        redraw_label(hwnd);
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+        if (selecting && hwnd == selected_label) {
+            int end = label_char_at(hwnd, x, y);
+            if (end != select_end) {
+                select_end = end;
+                redraw_label(hwnd);
+            }
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        if (selecting) {
+            selecting = false;
+            ReleaseCapture();
+            if (select_anchor == select_end) leave_label(hwnd); // just a click
+        }
+        return 0;
+
+    case WM_CAPTURECHANGED:
+        selecting = false;
+        return 0;
+
+    case WM_KILLFOCUS:
+        if (hwnd == selected_label) clear_label_selection();
+        return 0;
+
+    case WM_KEYDOWN: {
+        bool ctrl = GetKeyState(VK_CONTROL) < 0;
+
+        if (wParam == 'C' && ctrl) {
+            copy_label_selection();
+            leave_label(hwnd);
+        }
+        else if (wParam == 'A' && ctrl && hwnd == selected_label) {
+            select_anchor = 0;
+            select_end = (int)screen_labels[hwnd].text.size();
+            redraw_label(hwnd);
+        }
+        else if (wParam == VK_ESCAPE) {
+            leave_label(hwnd);
+        }
+        return 0;
+    }
+    }
+
+    return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
 ULONGLONG now_us() {
@@ -1472,8 +1904,12 @@ void place_label(HWND hwnd, const ScreenLabel& label) {
     if (GetWindowRgnBox(hwnd, &current) == ERROR || !EqualRect(&current, &visible))
         SetWindowRgn(hwnd, CreateRectRgnIndirect(&visible), TRUE);
 
-    SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-        SWP_NOACTIVATE);
+    // above the app, but below Tyst's own window while that is being used
+    HWND front = GetForegroundWindow();
+    bool below = front && is_own_window(front) && !screen_labels.count(front);
+
+    SetWindowPos(hwnd, below ? front : HWND_TOPMOST,
+        r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
 }
 
 // One axis of a critically damped spring: speeds up and slows down softly, without bouncing,
@@ -1536,9 +1972,8 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
     auto old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     while (label_windows.size() < labels.size()) {
-        // layered + transparent: clicks go through to the app underneath
         HWND hwnd = CreateWindowEx(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             LABEL_CLASS, L"", WS_POPUP,
             0, 0, 1, 1,
             nullptr, nullptr, GetModuleHandle(NULL), nullptr
@@ -1555,7 +1990,7 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
     }
 
     auto looks_same = [](const ScreenLabel& a, const ScreenLabel& b) {
-        return a.text == b.text && a.color == b.color &&
+        return a.text == b.text && a.color == b.color && a.back == b.back && a.app == b.app &&
             a.rect.right - a.rect.left == b.rect.right - b.rect.left &&
             a.rect.bottom - a.rect.top == b.rect.bottom - b.rect.top;
     };
@@ -1617,6 +2052,7 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
             if (available.empty()) break;
             assigned[i] = available.back();
             available.pop_back();
+            leave_label(assigned[i]); // it is about to show something else
 
             ScreenLabel next = labels[i];
             if (same_place(motion, next)) {
@@ -1639,7 +2075,11 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
     }
 
     for (HWND hwnd : available) {
-        if (!screen_labels.erase(hwnd)) continue;
+        if (!screen_labels.count(hwnd)) continue;
+
+        leave_label(hwnd);
+        screen_labels.erase(hwnd);
+        label_layouts.erase(hwnd);
         ShowWindow(hwnd, SW_HIDE);
     }
 
@@ -1697,6 +2137,12 @@ LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 // Window rendering
+
+void drag_slider(HWND hwnd, int x) {
+    int width = slider_rect.right - slider_rect.left;
+    set_box_opacity((x - slider_rect.left) * 100 / width);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
@@ -1799,7 +2245,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         HPEN outerPen = CreatePen(PS_SOLID, 3, RGB(90, 60, 180));
         HPEN oldOuter = (HPEN)SelectObject(hdc, outerPen);
 
-        RoundRect(hdc, padding, padding, 260 - padding, 160 - padding, 18, 18);
+        RoundRect(hdc, padding, padding, 260 - padding, WINDOW_HEIGHT - padding, 18, 18);
 
         SelectObject(hdc, oldOuter);
         DeleteObject(outerPen);
@@ -1813,7 +2259,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             padding + 1,
             padding + 1,
             260 - padding - 1,
-            160 - padding - 1,
+            WINDOW_HEIGHT - padding - 1,
             16,
             16
         );
@@ -1874,6 +2320,38 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         SelectObject(hdc, oldHollow);
 
         DeleteObject(outlinePen);
+
+        // box opacity slider
+        SetTextColor(hdc, RGB(180, 180, 180));
+
+        RECT box_label = { 20, slider_rect.top, slider_rect.left, slider_rect.bottom };
+        DrawTextW(hdc, L"Box", -1, &box_label, DT_VCENTER | DT_SINGLELINE);
+
+        RECT box_value = { slider_rect.right, slider_rect.top, 240, slider_rect.bottom };
+        std::wstring percent = std::to_wstring(box_opacity) + L"%";
+        DrawTextW(hdc, percent.c_str(), -1, &box_value, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        int slider_y = (slider_rect.top + slider_rect.bottom) / 2;
+        int knob_x = slider_rect.left + (slider_rect.right - slider_rect.left) * box_opacity / 100;
+
+        auto draw_track = [&](int from, int to, COLORREF color) {
+            HPEN track = CreatePen(PS_SOLID, 3, color);
+            HPEN old_track = (HPEN)SelectObject(hdc, track);
+            MoveToEx(hdc, from, slider_y, NULL);
+            LineTo(hdc, to, slider_y);
+            SelectObject(hdc, old_track);
+            DeleteObject(track);
+        };
+        draw_track(slider_rect.left, slider_rect.right, RGB(65, 65, 85));
+        draw_track(slider_rect.left, knob_x, RGB(140, 80, 255));
+
+        HBRUSH knob = CreateSolidBrush(RGB(220, 220, 255));
+        HBRUSH old_knob = (HBRUSH)SelectObject(hdc, knob);
+        HPEN old_knob_pen = (HPEN)SelectObject(hdc, GetStockObject(NULL_PEN));
+        Ellipse(hdc, knob_x - 6, slider_y - 6, knob_x + 7, slider_y + 7);
+        SelectObject(hdc, old_knob_pen);
+        SelectObject(hdc, old_knob);
+        DeleteObject(knob);
 
         // btn text
         SetTextColor(hdc, RGB(220, 220, 255));
@@ -2005,7 +2483,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         if (sidebar_scroll > sidebar_content_height)
             sidebar_scroll = sidebar_content_height;
 
-        int visible_height = 160; // wnd height
+        int visible_height = WINDOW_HEIGHT;
         int max_scroll = max(0, sidebar_content_height - visible_height);
 
         if (sidebar_scroll > max_scroll)
@@ -2030,8 +2508,26 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    case WM_LBUTTONUP:
+        if (slider_dragging) {
+            slider_dragging = false;
+            ReleaseCapture();
+            save_settings();
+            return 0;
+        }
+        break;
+
+    case WM_CAPTURECHANGED:
+        slider_dragging = false;
+        break;
+
     case WM_MOUSEMOVE:
     {
+        if (slider_dragging) {
+            drag_slider(hwnd, (short)LOWORD(lParam));
+            return 0;
+        }
+
         if (!sidebar_open) break;
 
         int x_start = 260 + 15;
@@ -2160,6 +2656,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
+        // a little outside counts too, so both ends are easy to reach
+        RECT slider_area = slider_rect;
+        InflateRect(&slider_area, 8, 0);
+        if (PtInRect(&slider_area, pt)) {
+            SetCapture(hwnd);
+            slider_dragging = true;
+            drag_slider(hwnd, pt.x);
+            return 0;
+        }
+
         if (PtInRect(&screen_rect, pt)) {
             toggle_screen_mode();
             InvalidateRect(hwnd, NULL, TRUE);
@@ -2171,10 +2677,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
             int new_width = sidebar_open ? 260 + sidebar_width : 260;
 
-            SetWindowPos(hwnd, NULL, 0, 0, new_width, 160,
+            SetWindowPos(hwnd, NULL, 0, 0, new_width, WINDOW_HEIGHT,
                 SWP_NOMOVE | SWP_NOZORDER);
 
-            update_window_region(hwnd, new_width, 160);
+            update_window_region(hwnd, new_width, WINDOW_HEIGHT);
 
             RedrawWindow(hwnd, NULL, NULL,
                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -2364,7 +2870,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return TRUE;
         }
 
-        if (PtInRect(&screen_rect, pt)) {
+        if (PtInRect(&screen_rect, pt) || PtInRect(&slider_rect, pt)) {
             SetCursor(LoadCursor(nullptr, IDC_HAND));
             return TRUE;
         }
@@ -2450,12 +2956,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_CLIPBOARDUPDATE: {
-        if (!g_enabled) return 0;
-
+        // before the enabled check, or the flag would stay set and skip a later copy
         if (internal_change) {
             internal_change = false;
             return 0;
         }
+
+        if (!g_enabled) return 0;
 
         std::wstring wtext = get_clipboard_text();
         std::string text = wstring_to_utf8(wtext);
@@ -2578,7 +3085,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         CLASS_NAME,
         L"Tyst",
         WS_POPUP | WS_VISIBLE,
-        100, 100, 260, 160,
+        100, 100, 260, WINDOW_HEIGHT,
         nullptr, nullptr, hInstance, nullptr
     );
 
@@ -2620,6 +3127,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     save_peers();
 
+    load_settings();
+
     HICON hIcon = (HICON)LoadImage(
         hInstance,
         MAKEINTRESOURCE(IDI_ICON1),
@@ -2634,7 +3143,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     main_hwnd = hwnd;
 
     // rounded window shape
-    HRGN region = CreateRoundRectRgn(0, 0, 260, 160, 20, 20);
+    HRGN region = CreateRoundRectRgn(0, 0, 260, WINDOW_HEIGHT, 20, 20);
     SetWindowRgn(hwnd, region, TRUE);
 
     ShowWindow(hwnd, nCmdShow);
@@ -2661,7 +3170,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 	AddClipboardFormatListener(hwnd);
 
     WNDCLASS lwc = {};
-    lwc.lpfnWndProc = DefWindowProc; // drawn by render_label
+    lwc.style = CS_DBLCLKS;
+    lwc.lpfnWndProc = LabelProc;
     lwc.hInstance = hInstance;
     lwc.lpszClassName = LABEL_CLASS;
 

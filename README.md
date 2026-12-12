@@ -67,10 +67,16 @@ Tyst makes sure what you send is **not readable plaintext**, even if the platfor
 Click `Screen: off` in the Tyst window to turn it on. Tyst then finds encrypted messages in the window you are using and shows the decrypted text over them, without copying.
 
 * Uses Windows UI Automation, the interface screen readers use
-* Read-only: no hooks, no injection, no screenshots, no input sent to other apps
+* No hooks, no injection, no screenshots
+* The only input passed on to the app is scrolling, when the mouse is over a label
+* Labels use the colors the app reports for the message. No pixels are read
 * Only text containing `SHHH#:` is passed to Tyst
 * Skips windows that block screen capture
 * Decrypted labels are hidden from screenshots and screen sharing
+
+Drag over a label to select text, or double-click to select all of it, then press `Ctrl+C`. It is copied as plain text. `Esc` cancels.
+
+The `Box` slider sets how solid the box around the text is. The text itself always has a solid background.
 
 It needs the app to expose its text to Windows and to show the whole message. Where that doesn't work, copy the message instead.
 
@@ -107,6 +113,7 @@ Get-FileHash .\Tyst.exe -Algorithm SHA256
 
 * `identity.bin` → encrypted keypair
 * `peers.bin` → known peers
+* `settings.txt` → box opacity
 
 Do not share your `identity.bin`.
 
