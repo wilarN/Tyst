@@ -659,6 +659,12 @@ std::wstring peer_display_name(const std::string& key) {
     return fp;
 }
 
+// Heading for a message we sent ourselves
+std::string own_message_label(const std::string& key) {
+    return "You -> [" +
+        wstring_to_utf8(fingerprint_from_key((const unsigned char*)key.data())) + "]: ";
+}
+
 // Ask about an unknown key. Posted, so the prompt opens after clipboard handling is done.
 // One prompt at a time; copying the key or message again asks again.
 void request_new_peer(const std::string& key) {
@@ -845,7 +851,7 @@ DecryptResult decrypt_message(const std::string& text) {
 
     if (opened.own) {
         return { DecryptResultType::Message,
-            "[You to] " + wstring_to_utf8(peer_display_name(key)) + " " + msg };
+            own_message_label(key) + msg };
     }
 
     // Only accepted contacts can become the recipient by messaging us
@@ -1278,7 +1284,7 @@ bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, COLORREF&
             std::string name = wstring_to_utf8(peer_display_name(opened.peer));
 
             if (opened.own) {
-                result += "You to " + name + ": ";
+                result += own_message_label(opened.peer);
             }
             else if (known_peers.count(opened.peer)) {
                 result += name + ": ";
