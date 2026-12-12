@@ -576,20 +576,33 @@ void save_settings() {
     if (fopen_s(&f, "settings.txt", "w") != 0) return;
 
     fprintf(f, "box_opacity=%d\n", box_opacity);
+    fprintf(f, "screen_mode=%d\n", screen_mode ? 1 : 0);
+    fprintf(f, "enter_mode=%d\n", enter_mode ? 1 : 0);
     fprintf(f, "enter_explained=%d\n", enter_explained ? 1 : 0);
     fclose(f);
 }
 
+// Call before the screen thread starts. Settings missing from the file keep their defaults.
 void load_settings() {
     FILE* f;
     if (fopen_s(&f, "settings.txt", "r") != 0) return;
 
+    char line[128], name[64];
     int value;
-    if (fscanf_s(f, "box_opacity=%d", &value) == 1)
-        box_opacity = max(0, min(100, value));
-    if (fscanf_s(f, " enter_explained=%d", &value) == 1)
-        enter_explained = value != 0;
+    bool enter = false;
+
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf_s(line, "%63[^=]=%d", name, (unsigned)sizeof(name), &value) != 2) continue;
+
+        std::string key = name;
+        if (key == "box_opacity") box_opacity = max(0, min(100, value));
+        else if (key == "screen_mode") screen_mode = value != 0;
+        else if (key == "enter_mode") enter = value != 0;
+        else if (key == "enter_explained") enter_explained = value != 0;
+    }
     fclose(f);
+
+    enter_mode = enter && screen_mode; // can't work without it
 }
 
 void load_peers() {
@@ -2895,6 +2908,7 @@ void toggle_screen_mode() {
     SetEvent(screen_wake);
     update_screen_labels();
     update_enter_key();
+    save_settings();
 }
 
 void explain_enter_mode() {
@@ -2919,6 +2933,7 @@ void toggle_enter_mode() {
 
     if (enter_mode && !screen_mode) toggle_screen_mode();
     update_enter_key();
+    save_settings();
 }
 
 #pragma endregion
@@ -3008,7 +3023,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         // title
         SetTextColor(hdc, RGB(255, 255, 255));
-        std::wstring title = L"Tyst v0.1.3 [" + instance_id + L"]";
+        std::wstring title = L"Tyst v0.1.4 [" + instance_id + L"]";
         TextOutW(hdc, 20, 20, title.c_str(), static_cast<int>(title.length()));
 
         // status dot

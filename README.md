@@ -120,7 +120,7 @@ Get-FileHash .\Tyst.exe -Algorithm SHA256
 
 * `identity.bin` → encrypted keypair
 * `peers.bin` → known peers and the selected contact (encrypted)
-* `settings.txt` → box opacity, and whether the Encrypt on Enter popup has been shown
+* `settings.txt` → whether Screen and Encrypt on Enter are on, box opacity, and whether the Encrypt on Enter popup has been shown
 
 Do not share your `identity.bin`.
 
