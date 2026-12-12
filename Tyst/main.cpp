@@ -102,7 +102,7 @@ bool overlay_is_decrypted = false;
 
 struct TextSegment {
     std::wstring text;
-    bool is_decrypted;
+    bool red; // not encrypted, or a warning
 };
 
 std::vector<TextSegment> overlay_segments;
@@ -148,11 +148,19 @@ std::mutex screen_mutex;
 std::vector<ScreenHit> screen_hits; // guarded by screen_mutex
 
 // Screen text already decrypted, so scrolling doesn't decrypt it again. UI thread only.
+struct TextRange {
+    int start = 0;
+    int end = 0;
+
+    bool operator==(const TextRange& o) const { return start == o.start && end == o.end; }
+};
+
 struct ScreenText {
     bool opened = false;
     bool unknown = false; // from someone who is not a contact
     std::wstring text;
     std::vector<std::string> peers; // who the messages are from or to
+    std::vector<TextRange> cleartext;
 };
 
 const size_t MAX_SCREEN_TEXTS = 200;
@@ -959,14 +967,14 @@ std::vector<TextSegment> build_segments(const std::string& text) {
 
         // normal text before encrypted
         if (found == std::string::npos) {
-            segments.push_back({ to_wstring(text.substr(pos)), false });
+            segments.push_back({ to_wstring(text.substr(pos)), true });
             break;
         }
 
         if (found > pos) {
             segments.push_back({
                 to_wstring(text.substr(pos, found - pos)),
-                false
+                true
                 });
         }
 
@@ -978,7 +986,7 @@ std::vector<TextSegment> build_segments(const std::string& text) {
 
         segments.push_back({
             to_wstring(result.text),
-            true
+            false
             });
 
         pos = end;
@@ -1045,7 +1053,7 @@ int layout_overlay(HDC hdc, bool draw) {
     HFONT old_font = (HFONT)SelectObject(hdc, font);
 
     for (auto& seg : overlay_segments)
-        add_text(seg.text.c_str(), seg.is_decrypted ? RGB(255, 80, 80) : RGB(230, 230, 230));
+        add_text(seg.text.c_str(), seg.red ? RGB(255, 80, 80) : RGB(230, 230, 230));
 
     y += 6;
     SelectObject(hdc, hint_font);
@@ -1358,6 +1366,7 @@ struct ScreenLabel {
     std::wstring text;
     COLORREF color = 0;
     COLORREF back = 0;
+    std::vector<TextRange> cleartext; // typed around the encrypted part, shown in red
 
     // Where the label is drawn relative to rect. Glides to zero.
     double offset_x = 0, offset_y = 0;
@@ -1383,16 +1392,23 @@ std::map<HWND, ScreenLabel> screen_labels;  // what each visible label shows
 
 // Replaces every block we can open with its text. False if there are none.
 bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, bool& unknown,
-    std::vector<std::string>* peers = nullptr) {
+    std::vector<std::string>* peers = nullptr, std::vector<TextRange>* cleartext = nullptr) {
     static const char* BLOCK_CHARS =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
     std::string text = wstring_to_utf8(wtext);
-    std::string result;
+    std::wstring result;
     bool opened_any = false;
     size_t pos = 0;
 
     unknown = false;
+
+    auto add_cleartext = [&](const std::string& part) {
+        int from = (int)result.size();
+        result += to_wstring(part);
+        if (cleartext && part.find_first_not_of(" \t\r\n") != std::string::npos)
+            cleartext->push_back({ from, (int)result.size() });
+    };
 
     while (true) {
         size_t start = text.find(PREFIX, pos);
@@ -1401,38 +1417,38 @@ bool decrypt_screen_text(const std::wstring& wtext, std::wstring& out, bool& unk
         size_t end = text.find_first_not_of(BLOCK_CHARS, start + PREFIX.size());
         if (end == std::string::npos) end = text.size();
 
-        result += text.substr(pos, start - pos);
+        add_cleartext(text.substr(pos, start - pos));
 
         std::string block = text.substr(start, end - start);
         OpenedMessage opened;
 
         if (open_message(block, opened)) {
-            std::string name = wstring_to_utf8(peer_display_name(opened.peer));
+            std::wstring name = peer_display_name(opened.peer);
 
             if (opened.own) {
-                result += own_message_label(opened.peer);
+                result += to_wstring(own_message_label(opened.peer));
             }
             else if (known_peers.count(opened.peer)) {
-                result += name + ": ";
+                result += name + L": ";
             }
             else {
-                result += "Unknown sender " + name + ": ";
+                result += L"Unknown sender " + name + L": ";
                 unknown = true;
             }
 
-            result += opened.text;
+            result += to_wstring(opened.text);
             opened_any = true;
             if (peers) peers->push_back(opened.peer);
         }
         else {
-            result += block;
+            result += to_wstring(block);
         }
 
         pos = end;
     }
 
-    result += text.substr(pos);
-    out = to_wstring(result);
+    add_cleartext(text.substr(pos));
+    out = result;
     return opened_any;
 }
 
@@ -1443,12 +1459,37 @@ const ScreenText& get_screen_text(const std::wstring& text) {
     if (screen_texts.size() >= MAX_SCREEN_TEXTS) screen_texts.clear();
 
     ScreenText& entry = screen_texts[text];
-    entry.opened = decrypt_screen_text(text, entry.text, entry.unknown, &entry.peers);
+    entry.opened = decrypt_screen_text(text, entry.text, entry.unknown, &entry.peers, &entry.cleartext);
     return entry;
 }
 
 int brightness(COLORREF c) {
     return (GetRValue(c) * 299 + GetGValue(c) * 587 + GetBValue(c) * 114) / 1000;
+}
+
+double contrast(COLORREF a, COLORREF b) {
+    auto light = [](COLORREF c) {
+        auto channel = [](int v) {
+            double x = v / 255.0;
+            return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * channel(GetRValue(c)) + 0.7152 * channel(GetGValue(c)) +
+            0.0722 * channel(GetBValue(c)) + 0.05;
+    };
+    double x = light(a), y = light(b);
+    return x > y ? x / y : y / x;
+}
+
+// A red that can be read on this background
+COLORREF warning_red(COLORREF back) {
+    const COLORREF reds[] = { RGB(255, 95, 95), RGB(190, 0, 0), RGB(90, 0, 0) };
+    COLORREF best = reds[0];
+
+    for (COLORREF red : reds) {
+        if (contrast(red, back) >= 4) return red;
+        if (contrast(red, back) > contrast(best, back)) best = red;
+    }
+    return best;
 }
 
 std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits) {
@@ -1472,6 +1513,7 @@ std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits)
         ScreenLabel label;
         label.text = decrypted.text;
         label.app = hits[i].app;
+        label.cleartext = decrypted.cleartext;
 
         // look like the original message, or Tyst's own colors if the app doesn't report them
         label.back = hits[i].has_colors ? hits[i].back : RGB(36, 30, 52);
@@ -1660,23 +1702,31 @@ void render_label(HWND hwnd, const ScreenLabel& label) {
         SetTextColor(hdc, label.color);
         TextOutW(hdc, line.rect.left, line.rect.top, text, line.length);
 
-        int from = max(select_from - line.start, 0);
-        int to = min(select_to - line.start, line.length);
-        if (from >= to) continue;
+        // draws part of the line again in other colors
+        auto mark = [&](int start, int end, COLORREF color, COLORREF back) {
+            int from = max(start - line.start, 0);
+            int to = min(end - line.start, line.length);
+            if (from >= to) return;
 
-        RECT marked = line.rect;
-        marked.right = marked.left + text_width(hdc, label.text, line.start, to);
-        marked.left += text_width(hdc, label.text, line.start, from);
+            RECT marked = line.rect;
+            marked.right = marked.left + text_width(hdc, label.text, line.start, to);
+            marked.left += text_width(hdc, label.text, line.start, from);
 
-        HBRUSH highlight = CreateSolidBrush(RGB(0, 103, 192));
-        FillRect(hdc, &marked, highlight);
-        DeleteObject(highlight);
+            HBRUSH brush = CreateSolidBrush(back);
+            FillRect(hdc, &marked, brush);
+            DeleteObject(brush);
 
-        SaveDC(hdc);
-        IntersectClipRect(hdc, marked.left, marked.top, marked.right, marked.bottom);
-        SetTextColor(hdc, RGB(255, 255, 255));
-        TextOutW(hdc, line.rect.left, line.rect.top, text, line.length);
-        RestoreDC(hdc, -1);
+            SaveDC(hdc);
+            IntersectClipRect(hdc, marked.left, marked.top, marked.right, marked.bottom);
+            SetTextColor(hdc, color);
+            TextOutW(hdc, line.rect.left, line.rect.top, text, line.length);
+            RestoreDC(hdc, -1);
+        };
+
+        for (auto& range : label.cleartext)
+            mark(range.start, range.end, warning_red(label.back), label.back);
+
+        mark(select_from, select_to, RGB(255, 255, 255), RGB(0, 103, 192));
     }
 
     SelectObject(hdc, old_font);
@@ -2031,6 +2081,7 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
 
     auto looks_same = [](const ScreenLabel& a, const ScreenLabel& b) {
         return a.text == b.text && a.color == b.color && a.back == b.back && a.app == b.app &&
+            a.cleartext == b.cleartext &&
             a.rect.right - a.rect.left == b.rect.right - b.rect.left &&
             a.rect.bottom - a.rect.top == b.rect.bottom - b.rect.top;
     };

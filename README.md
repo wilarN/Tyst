@@ -79,6 +79,8 @@ Drag over a label to select text, or double-click to select all of it, then pres
 
 The `Box` slider sets how solid the box around the text is. The text itself always has a solid background.
 
+Text in red was not encrypted. Anything typed before or after a pasted `SHHH#:` block is sent as normal text.
+
 If you copy text while no contact is selected, Tyst asks whether to encrypt to the person whose messages are on screen.
 
 It needs the app to expose its text to Windows and to show the whole message. Where that doesn't work, copy the message instead.
