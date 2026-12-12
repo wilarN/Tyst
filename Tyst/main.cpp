@@ -10,6 +10,8 @@
 #include <UIAutomation.h>
 #include <wrl/client.h>
 #include <dwmapi.h>
+#include <d2d1.h>
+#include <dwrite.h>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -22,6 +24,10 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+
+template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
 #pragma region vars
 
@@ -166,14 +172,42 @@ struct ScreenText {
 const size_t MAX_SCREEN_TEXTS = 200;
 std::map<std::wstring, ScreenText> screen_texts;
 
+// Encrypt on Enter. While the box being typed in belongs to a chat with encrypted messages on
+// screen, Tyst claims the Enter key, replaces the text with its encrypted form and only then
+// presses Enter itself.
+
+const UINT WM_TYST_RELEASE_ENTER = WM_APP + 4;
+const UINT WM_TYST_ENTER_DONE = WM_APP + 5;
+const int ENTER_HOTKEY_ID = 2;
+const UINT_PTR ENTER_TIMER_ID = 5;
+
+struct ComposeBox {
+    HWND app = nullptr; // null if the focus is not in a suitable text box
+    RECT rect{};
+
+    bool operator==(const ComposeBox& o) const { return app == o.app && EqualRect(&rect, &o.rect); }
+};
+
+enum class EnterResult { Sent, Busy, Changed, Unreadable, Mixed, NotConfirmed };
+
+std::atomic<bool> enter_mode{ false };
+ComposeBox screen_compose;          // guarded by screen_mutex
+bool enter_claimed = false;
+bool enter_sending = false;
+HWND enter_app = nullptr;
+std::string enter_peer;
+std::thread enter_thread;
+std::atomic<DWORD> own_clipboard_change{ 0 }; // clipboard changes up to this one were made by Tyst
+
 // UI / interaction
 
 RECT toggle_rect = { 150, 55, 200, 75 };
 RECT status_rect = { 40, 50, 140, 80 };
-RECT screen_rect = { 145, 52, 250, 74 };
+RECT screen_rect = { 145, 55, 250, 77 };
 RECT copykey_rect = { 20, 110, 240, 140 };
-RECT slider_rect = { 60, 148, 195, 176 };
-const int WINDOW_HEIGHT = 190;
+RECT slider_rect = { 60, 148, 185, 176 };
+RECT enter_rect = { 20, 180, 240, 204 };
+const int WINDOW_HEIGHT = 215;
 
 int box_opacity = 100; // percent, of the label box around the text
 bool slider_dragging = false;
@@ -776,11 +810,9 @@ std::wstring fingerprint_from_key(const unsigned char* key) {
 }
 
 // Encrypt plaintext --> base64 packet
-std::string encrypt_message(const std::string& text) {
+std::string encrypt_for(const std::string& key, const std::string& text) {
 
-    if (!has_target) return "";
-
-    const unsigned char* receiver_pub = current_target.data();
+    const unsigned char* receiver_pub = (const unsigned char*)key.data();
 
     unsigned char nonce[crypto_box_NONCEBYTES];
     randombytes_buf(nonce, sizeof nonce);
@@ -789,14 +821,14 @@ std::string encrypt_message(const std::string& text) {
         text.size() + crypto_box_MACBYTES
     );
 
-    crypto_box_easy(
+    if (crypto_box_easy(
         ciphertext.data(),
         (const unsigned char*)text.c_str(),
         text.size(),
         nonce,
         receiver_pub,
         MY_SECRET_KEY
-    );
+    ) != 0) return "";
 
     std::vector<unsigned char> combined;
 
@@ -819,6 +851,12 @@ std::string encrypt_message(const std::string& text) {
     );
 
     return PREFIX + base64_encode(combined);
+}
+
+// Encrypts to the selected contact. Empty if there is none.
+std::string encrypt_message(const std::string& text) {
+    if (!has_target) return "";
+    return encrypt_for(get_current_target_key(), text);
 }
 
 std::wstring get_fingerprint() {
@@ -1017,18 +1055,105 @@ bool is_encrypted(const std::string& text) {
 #pragma region overlay_logic
 // Overlay logic
 
-HFONT create_overlay_font(int height) {
+// For the fixed texts in the main window
+HFONT create_app_font(int height) {
     return CreateFontW(
         height, 0, 0, 0,
-        FW_MEDIUM,
+        FW_NORMAL,
         FALSE, FALSE, FALSE,
         DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE,
-        L"Segoe UI Emoji"
+        L"Verdana"
     );
+}
+
+// Messages and names are drawn with DirectWrite, which does emoji in color. GDI can't.
+// Only used on the UI thread.
+struct TextSystem {
+    ComPtr<IDWriteFactory> write;
+    ComPtr<ID2D1Factory> draw;
+    ComPtr<ID2D1DCRenderTarget> target;
+
+    TextSystem() {
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)write.GetAddressOf());
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, draw.GetAddressOf());
+        create_target();
+    }
+
+    void create_target() {
+        target.Reset();
+        if (!draw) return;
+
+        D2D1_RENDER_TARGET_PROPERTIES options{};
+        options.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        options.pixelFormat = { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE };
+        options.dpiX = options.dpiY = 96; // sizes are in pixels everywhere
+        draw->CreateDCRenderTarget(&options, &target);
+        if (target) target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    }
+
+    bool ready() const { return write && target; }
+};
+
+TextSystem& text_system() {
+    static TextSystem system;
+    return system;
+}
+
+// Every line is exactly height pixels, also with emoji in it. Null if it can't be created.
+ComPtr<IDWriteTextLayout> create_text(const std::wstring& text, int height, float width, bool wrap = true) {
+    const float ASCENT = 1.005f, LINE = 1.215f; // of Verdana, relative to the font size
+
+    ComPtr<IDWriteTextFormat> format;
+    ComPtr<IDWriteTextLayout> layout;
+    IDWriteFactory* write = text_system().write.Get();
+
+    if (!write || FAILED(write->CreateTextFormat(L"Verdana", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, height / LINE, L"", &format))) return nullptr;
+
+    format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, (float)height, height * ASCENT / LINE);
+    format->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    write->CreateTextLayout(text.c_str(), (UINT32)text.size(), format.Get(), max(width, 1.0f), 100000.0f, &layout);
+    return layout;
+}
+
+SIZE text_size(IDWriteTextLayout* layout) {
+    DWRITE_TEXT_METRICS metrics{};
+    if (layout) layout->GetMetrics(&metrics);
+    return { (LONG)std::ceil(metrics.widthIncludingTrailingWhitespace), (LONG)std::ceil(metrics.height) };
+}
+
+D2D1_COLOR_F to_d2d(COLORREF color) {
+    return { GetRValue(color) / 255.0f, GetGValue(color) / 255.0f, GetBValue(color) / 255.0f, 1.0f };
+}
+
+// Calls paint with a Direct2D target that draws on the given part of hdc, in hdc's coordinates
+template <class Paint>
+void draw_on(HDC hdc, const RECT& area, Paint paint) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        ID2D1DCRenderTarget* target = text_system().target.Get();
+        if (!target) return;
+
+        GdiFlush();
+        if (SUCCEEDED(target->BindDC(hdc, &area))) {
+            target->BeginDraw();
+            target->SetTransform(D2D1::Matrix3x2F::Translation(-(float)area.left, -(float)area.top));
+            paint(target);
+            if (SUCCEEDED(target->EndDraw())) return;
+        }
+        text_system().create_target(); // lost, for example when the display changed
+    }
+}
+
+void draw_text(ID2D1RenderTarget* target, IDWriteTextLayout* layout, float x, float y, COLORREF color) {
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (!layout || FAILED(target->CreateSolidColorBrush(to_d2d(color), &brush))) return;
+
+    target->DrawTextLayout({ x, y }, layout, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 
 // Lays out the popup text and returns the total height. Draws only if draw is true,
@@ -1036,32 +1161,24 @@ HFONT create_overlay_font(int height) {
 int layout_overlay(HDC hdc, bool draw) {
     int y = OVERLAY_PAD_Y;
 
-    auto add_text = [&](const wchar_t* text, COLORREF color) {
-        RECT r = { OVERLAY_PAD_X, y, OVERLAY_PAD_X + OVERLAY_TEXT_WIDTH, y };
-        DrawTextW(hdc, text, -1, &r, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    auto add_text = [&](const std::wstring& text, int font_height, COLORREF color) {
+        ComPtr<IDWriteTextLayout> layout = create_text(text, font_height, (float)OVERLAY_TEXT_WIDTH);
+        int height = text_size(layout.Get()).cy;
 
         if (draw) {
-            SetTextColor(hdc, color);
-            DrawTextW(hdc, text, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
+            RECT area = { 0, y, OVERLAY_TEXT_WIDTH + 2 * OVERLAY_PAD_X, y + height };
+            draw_on(hdc, area, [&](ID2D1RenderTarget* target) {
+                draw_text(target, layout.Get(), (float)OVERLAY_PAD_X, (float)y, color);
+            });
         }
-
-        y = r.bottom;
+        y += height;
     };
 
-    HFONT font = create_overlay_font(16);
-    HFONT hint_font = create_overlay_font(12);
-    HFONT old_font = (HFONT)SelectObject(hdc, font);
-
     for (auto& seg : overlay_segments)
-        add_text(seg.text.c_str(), seg.red ? RGB(255, 80, 80) : RGB(230, 230, 230));
+        add_text(seg.text, 16, seg.red ? RGB(255, 80, 80) : RGB(230, 230, 230));
 
     y += 6;
-    SelectObject(hdc, hint_font);
-    add_text(OVERLAY_HINT, RGB(130, 130, 140));
-
-    SelectObject(hdc, old_font);
-    DeleteObject(font);
-    DeleteObject(hint_font);
+    add_text(OVERLAY_HINT, 12, RGB(130, 130, 140));
 
     return y + OVERLAY_PAD_Y;
 }
@@ -1134,8 +1251,41 @@ const size_t MAX_SCREEN_LABELS = 50;
 const DWORD SCREEN_TRACK_MS = 60;   // follow scrolling
 const DWORD SCREEN_SEARCH_MS = 500; // look for new messages
 
+bool create_automation(ComPtr<IUIAutomation>& uia) {
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&uia)))) return false;
+
+    // don't wait long for an app that has stopped responding
+    ComPtr<IUIAutomation2> uia2;
+    if (SUCCEEDED(uia.As(&uia2))) {
+        uia2->put_ConnectionTimeout(1000);
+        uia2->put_TransactionTimeout(2000);
+    }
+    return true;
+}
+
+// A focused text box that can be typed in and read, and is not a password
+bool get_text_box(IUIAutomation* uia, ComPtr<IUIAutomationElement>& element,
+    ComPtr<IUIAutomationTextPattern>& text, RECT& rect) {
+
+    if (FAILED(uia->GetFocusedElement(&element)) || !element) return false;
+
+    CONTROLTYPEID type = 0;
+    BOOL password = TRUE, read_only = TRUE;
+    ComPtr<IUIAutomationValuePattern> value;
+
+    element->get_CurrentControlType(&type);
+    if (type != UIA_EditControlTypeId && type != UIA_DocumentControlTypeId) return false;
+
+    if (FAILED(element->get_CurrentIsPassword(&password)) || password) return false;
+    if (FAILED(element->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&value))) || !value) return false;
+    if (FAILED(value->get_CurrentIsReadOnly(&read_only)) || read_only) return false;
+    if (FAILED(element->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&text))) || !text) return false;
+
+    return SUCCEEDED(element->get_CurrentBoundingRectangle(&rect));
+}
+
 class ScreenReader {
-    template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
     ComPtr<IUIAutomation> uia;
     ComPtr<IUIAutomationCondition> condition;
@@ -1149,15 +1299,7 @@ class ScreenReader {
 
 public:
     bool init() {
-        if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(&uia)))) return false;
-
-        // don't wait long for an app that has stopped responding
-        ComPtr<IUIAutomation2> uia2;
-        if (SUCCEEDED(uia.As(&uia2))) {
-            uia2->put_ConnectionTimeout(1000);
-            uia2->put_TransactionTimeout(2000);
-        }
+        if (!create_automation(uia)) return false;
 
         VARIANT prefix;
         prefix.vt = VT_BSTR;
@@ -1175,6 +1317,7 @@ public:
     }
 
     void clear() { elements.clear(); }
+    IUIAutomation* automation() { return uia.Get(); }
 
     // Slow: search the whole window
     void search(HWND hwnd) {
@@ -1274,6 +1417,23 @@ public:
     }
 };
 
+bool is_own_window(HWND hwnd);
+
+// The box being typed in, if there may be messages in the same window
+ComposeBox find_compose_box(IUIAutomation* uia, HWND app, const std::vector<ScreenHit>& hits) {
+    ComposeBox box;
+    if (hits.empty() || GetForegroundWindow() != app) return box;
+
+    ComPtr<IUIAutomationElement> element;
+    ComPtr<IUIAutomationTextPattern> text;
+    RECT rect{};
+    if (!get_text_box(uia, element, text, rect)) return box;
+
+    box.app = app;
+    box.rect = rect;
+    return box;
+}
+
 bool is_own_window(HWND hwnd) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -1304,11 +1464,13 @@ void screen_thread_main() {
         HWND last_window = nullptr;
         ULONGLONG next_search = 0;
         std::vector<ScreenHit> published;
+        ComposeBox published_compose;
 
         while (ready && screen_thread_running) {
             if (!screen_mode) {
                 reader.clear();
                 published.clear();
+                published_compose = {};
                 last_window = nullptr;
                 WaitForSingleObject(screen_wake, INFINITE);
                 continue;
@@ -1341,11 +1503,16 @@ void screen_thread_main() {
             bool tyst_in_front = front && is_own_window(front) && wcscmp(front_class, LABEL_CLASS) != 0;
             for (auto& hit : hits) hit.tyst_in_front = tyst_in_front;
 
-            if (hits != published) {
+            ComposeBox compose;
+            if (enter_mode && hwnd) compose = find_compose_box(reader.automation(), hwnd, hits);
+
+            if (hits != published || !(compose == published_compose)) {
                 published = hits;
+                published_compose = compose;
                 {
                     std::lock_guard<std::mutex> lock(screen_mutex);
                     screen_hits = std::move(hits);
+                    screen_compose = compose;
                 }
                 PostMessage(main_hwnd, WM_TYST_SCREEN, 0, 0);
             }
@@ -1533,8 +1700,6 @@ std::vector<ScreenLabel> build_screen_labels(const std::vector<ScreenHit>& hits)
     return labels;
 }
 
-// Text layout. DrawText can't tell where each character ends up, and selecting needs that.
-
 struct LabelLine {
     int start = 0;
     int length = 0;
@@ -1543,6 +1708,8 @@ struct LabelLine {
 
 struct LabelLayout {
     int font_height = 0;
+    ComPtr<IDWriteTextLayout> text;
+    POINT origin{};
     std::vector<LabelLine> lines;
 };
 
@@ -1554,93 +1721,46 @@ int select_anchor = 0;
 int select_end = 0;
 bool selecting = false;
 
-std::vector<LabelLine> wrap_text(HDC hdc, const std::wstring& text, int width) {
-    std::vector<LabelLine> lines;
-    int size = (int)text.size();
-    int pos = 0;
-
-    while (pos <= size) {
-        int end = (int)text.find(L'\n', pos);
-        if (end < 0) end = size;
-        int next = end + 1;
-        if (end > pos && text[end - 1] == L'\r') end--;
-
-        do {
-            int fit = 0;
-            SIZE extent;
-            GetTextExtentExPointW(hdc, text.c_str() + pos, end - pos, width, &fit, nullptr, &extent);
-
-            int length = end - pos;
-            int skip = 0;
-
-            if (fit < length) {
-                // break after the last space that fits, or inside a long word
-                length = max(fit, 1);
-                int space = length;
-                while (space > 0 && text[pos + space] != L' ') space--;
-
-                if (space > 0) {
-                    length = space;
-                    skip = 1;
-                }
-                else if (IS_HIGH_SURROGATE(text[pos + length - 1])) {
-                    length += length > 1 ? -1 : 1; // keep emoji whole
-                }
-            }
-
-            LabelLine line;
-            line.start = pos;
-            line.length = length;
-            lines.push_back(line);
-            pos += length + skip;
-        } while (pos < end);
-
-        pos = next;
-    }
-
-    return lines;
-}
-
-int text_width(HDC hdc, const std::wstring& text, int start, int length) {
-    SIZE extent{};
-    GetTextExtentPoint32W(hdc, text.c_str() + start, length, &extent);
-    return extent.cx;
-}
-
 // Finds the largest font that fits and centers the lines vertically
-LabelLayout layout_label(HDC hdc, const std::wstring& text, const RECT& area, int dpi) {
+LabelLayout layout_label(const std::wstring& text, const RECT& area, int dpi) {
     LabelLayout layout;
+    int available = area.bottom - area.top;
 
     for (int size = 16; size >= 10; size--) {
-        layout.font_height = MulDiv(size, dpi, 96);
+        int height = MulDiv(size, dpi, 96);
+        layout.font_height = height;
+        layout.text = create_text(text, height, (float)(area.right - area.left));
+        if (!layout.text) return layout;
 
-        HFONT font = create_overlay_font(layout.font_height);
-        HFONT old = (HFONT)SelectObject(hdc, font);
+        UINT32 count = 0;
+        layout.text->GetLineMetrics(nullptr, 0, &count);
 
-        TEXTMETRIC metrics;
-        GetTextMetrics(hdc, &metrics);
+        bool fits = (int)count * height <= available;
+        if (!fits && size > 10) continue;
 
-        layout.lines = wrap_text(hdc, text, area.right - area.left);
+        std::vector<DWRITE_LINE_METRICS> metrics(count);
+        layout.text->GetLineMetrics(metrics.data(), count, &count);
 
-        int available = area.bottom - area.top;
-        int needed = (int)layout.lines.size() * metrics.tmHeight;
-        bool fits = needed <= available;
+        int shown = fits ? (int)count : max(1, min((int)count, available / height));
+        layout.origin = { area.left, area.top + (fits ? (available - (int)count * height) / 2 : 0) };
 
-        if (fits || size == 10) {
-            if (!fits)
-                layout.lines.resize(max(1, min((int)layout.lines.size(), available / (int)metrics.tmHeight)));
+        int start = 0;
+        for (int i = 0; i < shown; i++) {
+            LabelLine line;
+            line.start = start;
+            line.length = (int)(metrics[i].length - metrics[i].trailingWhitespaceLength);
+            start += (int)metrics[i].length;
 
-            int y = area.top + (fits ? (available - needed) / 2 : 0);
-            for (auto& line : layout.lines) {
-                line.rect = { area.left, y,
-                    area.left + text_width(hdc, text, line.start, line.length), y + metrics.tmHeight };
-                y += metrics.tmHeight;
-            }
+            float right = 0, top = 0;
+            DWRITE_HIT_TEST_METRICS hit;
+            if (line.length)
+                layout.text->HitTestTextPosition(line.start + line.length - 1, TRUE, &right, &top, &hit);
+
+            int y = layout.origin.y + i * height;
+            line.rect = { area.left, y, area.left + (int)std::ceil(right), y + height };
+            layout.lines.push_back(line);
         }
-
-        SelectObject(hdc, old);
-        DeleteObject(font);
-        if (fits) break;
+        break;
     }
 
     return layout;
@@ -1687,51 +1807,50 @@ void render_label(HWND hwnd, const ScreenLabel& label) {
     InflateRect(&area, -(LABEL_GROW_X + 2), -LABEL_GROW_Y);
 
     LabelLayout& layout = label_layouts[hwnd];
-    layout = layout_label(hdc, label.text, area, dpi);
-
-    HFONT font = create_overlay_font(layout.font_height);
-    HFONT old_font = (HFONT)SelectObject(hdc, font);
-    SetBkMode(hdc, TRANSPARENT);
+    layout = layout_label(label.text, area, dpi);
 
     int select_from = hwnd == selected_label ? min(select_anchor, select_end) : 0;
     int select_to = hwnd == selected_label ? max(select_anchor, select_end) : 0;
 
-    for (auto& line : layout.lines) {
-        const wchar_t* text = label.text.c_str() + line.start;
+    if (layout.text && !layout.lines.empty()) draw_on(hdc, all, [&](ID2D1RenderTarget* target) {
+        D2D1_POINT_2F origin = { (float)layout.origin.x, (float)layout.origin.y };
 
-        SetTextColor(hdc, label.color);
-        TextOutW(hdc, line.rect.left, line.rect.top, text, line.length);
-
-        // draws part of the line again in other colors
-        auto mark = [&](int start, int end, COLORREF color, COLORREF back) {
-            int from = max(start - line.start, 0);
-            int to = min(end - line.start, line.length);
-            if (from >= to) return;
-
-            RECT marked = line.rect;
-            marked.right = marked.left + text_width(hdc, label.text, line.start, to);
-            marked.left += text_width(hdc, label.text, line.start, from);
-
-            HBRUSH brush = CreateSolidBrush(back);
-            FillRect(hdc, &marked, brush);
-            DeleteObject(brush);
-
-            SaveDC(hdc);
-            IntersectClipRect(hdc, marked.left, marked.top, marked.right, marked.bottom);
-            SetTextColor(hdc, color);
-            TextOutW(hdc, line.rect.left, line.rect.top, text, line.length);
-            RestoreDC(hdc, -1);
+        auto color_range = [&](int from, int to, COLORREF color) {
+            ComPtr<ID2D1SolidColorBrush> brush;
+            if (from < to && SUCCEEDED(target->CreateSolidColorBrush(to_d2d(color), &brush)))
+                layout.text->SetDrawingEffect(brush.Get(), { (UINT32)from, (UINT32)(to - from) });
         };
 
-        for (auto& range : label.cleartext)
-            mark(range.start, range.end, warning_red(label.back), label.back);
+        for (auto& range : label.cleartext) color_range(range.start, range.end, warning_red(label.back));
+        color_range(select_from, select_to, RGB(255, 255, 255));
 
-        mark(select_from, select_to, RGB(255, 255, 255), RGB(0, 103, 192));
-    }
+        // leave out lines there is no room for
+        target->PushAxisAlignedClip({ 0, 0, (float)width, (float)layout.lines.back().rect.bottom },
+            D2D1_ANTIALIAS_MODE_ALIASED);
 
-    SelectObject(hdc, old_font);
-    DeleteObject(font);
+        if (select_from < select_to) {
+            UINT32 count = 0;
+            layout.text->HitTestTextRange(select_from, select_to - select_from, origin.x, origin.y, nullptr, 0, &count);
+            std::vector<DWRITE_HIT_TEST_METRICS> parts(count);
+
+            ComPtr<ID2D1SolidColorBrush> brush;
+            if (count && SUCCEEDED(layout.text->HitTestTextRange(select_from, select_to - select_from,
+                origin.x, origin.y, parts.data(), count, &count)) &&
+                SUCCEEDED(target->CreateSolidColorBrush(to_d2d(RGB(0, 103, 192)), &brush))) {
+
+                for (auto& part : parts)
+                    target->FillRectangle({ part.left, part.top, part.left + part.width, part.top + part.height },
+                        brush.Get());
+            }
+        }
+
+        draw_text(target, layout.text.Get(), origin.x, origin.y, label.color);
+        target->PopAxisAlignedClip();
+    });
     GdiFlush();
+
+    // the colors belong to the drawing target, so don't keep them
+    if (layout.text) layout.text->SetDrawingEffect(nullptr, { 0, (UINT32)label.text.size() });
 
     std::vector<float> opacity((size_t)width * height, box_opacity / 100.0f);
 
@@ -1800,27 +1919,13 @@ int label_char_at(HWND hwnd, int x, int y) {
         }
     }
 
-    const std::wstring& text = label->second.text;
-    HDC hdc = CreateCompatibleDC(nullptr);
-    HFONT font = create_overlay_font(layout.font_height);
-    HFONT old = (HFONT)SelectObject(hdc, font);
+    BOOL trailing = FALSE, inside = FALSE;
+    DWRITE_HIT_TEST_METRICS hit{};
+    if (FAILED(layout.text->HitTestPoint((float)(x - layout.origin.x),
+        (line->rect.top + line->rect.bottom) / 2.0f - layout.origin.y, &trailing, &inside, &hit))) return line->start;
 
-    int best = 0;
-    int previous = 0;
-    for (int i = 1; i <= line->length; i++) {
-        if (i < line->length && IS_LOW_SURROGATE(text[line->start + i])) continue;
-
-        int edge = text_width(hdc, text, line->start, i);
-        if (x - line->rect.left < (previous + edge) / 2) break;
-        best = i;
-        previous = edge;
-    }
-
-    SelectObject(hdc, old);
-    DeleteObject(font);
-    DeleteDC(hdc);
-
-    return line->start + best;
+    int index = (int)(hit.textPosition + (trailing ? hit.length : 0));
+    return max(line->start, min(index, line->start + line->length));
 }
 
 void clear_label_selection() {
@@ -2190,7 +2295,7 @@ void update_screen_labels() {
 
 // Who the messages showing in app are from or to. The lowest one on screen wins, since chats
 // put the newest last. Contacts go first, so a stranger can't push in front of them.
-std::string find_screen_peer(HWND app, bool& others) {
+std::string find_screen_peer(HWND app, bool& others, bool prefer_selected = false) {
     std::vector<ScreenHit> hits;
     others = false;
 
@@ -2217,6 +2322,7 @@ std::string find_screen_peer(HWND app, bool& others) {
     }
 
     others = seen.size() > 1;
+    if (prefer_selected && has_target && seen.count(active_peer_key)) return active_peer_key;
     return contact.empty() ? stranger : contact;
 }
 
@@ -2269,15 +2375,17 @@ bool ask_suggested_peer(HWND owner) {
     bool known = known_peers.count(key) != 0;
 
     std::wstring prompt = known
-        ? L"No contact is selected. You are reading messages with "
-            + peer_display_name(key) + L".\n\nEncrypt to them?"
+        ? std::wstring(has_target ? L"Someone else is selected in Tyst." : L"No contact is selected.")
+            + L" You are reading messages with " + peer_display_name(key) + L".\n\nEncrypt to them?"
         : new_peer_prompt(key);
 
     if (suggested_others)
         prompt += L"\n\nThere are messages with other people on screen too. "
             L"To pick someone else, press Cancel and choose them in Tyst.";
 
-    prompt += L"\n\nWhat you copied is not encrypted until you press OK.";
+    prompt += suggested_text.empty()
+        ? L"\n\nNothing has been sent. After OK, press Enter again to send."
+        : L"\n\nWhat you copied is not encrypted until you press OK.";
 
     int answer = MessageBoxW(owner, prompt.c_str(),
         known ? L"Tyst - choose contact" : L"Tyst - new contact",
@@ -2295,8 +2403,340 @@ bool ask_suggested_peer(HWND owner) {
     return true;
 }
 
+// Encrypt on Enter: the part that types. Runs on its own thread, so Tyst stays responsive.
+
+void press_key(WORD key, bool ctrl) {
+    std::vector<INPUT> inputs;
+    auto add = [&](WORD vk, DWORD flags) {
+        INPUT input{};
+        input.type = INPUT_KEYBOARD;
+        input.ki.wVk = vk;
+        input.ki.wScan = (WORD)MapVirtualKey(vk, MAPVK_VK_TO_VSC);
+        input.ki.dwFlags = flags;
+        inputs.push_back(input);
+    };
+
+    if (ctrl) add(VK_CONTROL, 0);
+    add(key, 0);
+    add(key, KEYEVENTF_KEYUP);
+    if (ctrl) add(VK_CONTROL, KEYEVENTF_KEYUP);
+
+    SendInput((UINT)inputs.size(), inputs.data(), sizeof(INPUT));
+}
+
+std::wstring range_text(IUIAutomationTextRange* range) {
+    BSTR value = nullptr;
+    if (!range || FAILED(range->GetText(-1, &value)) || !value) return L"";
+
+    std::wstring text(value, SysStringLen(value));
+    SysFreeString(value);
+    return text;
+}
+
+const wchar_t EMBEDDED_OBJECT = 0xFFFC; // stands for an image and such, and for an empty box
+
+// For comparing: apps add their own line breaks and placeholders
+std::wstring without_spaces(const std::wstring& text) {
+    std::wstring out;
+    for (wchar_t c : text)
+        if (!iswspace(c) && c != 0xA0 && c != 0x200B && c != 0xFEFF && c != EMBEDDED_OBJECT) out += c;
+    return out;
+}
+
+// True if there is nothing but encrypted blocks
+bool is_only_encrypted(const std::wstring& wtext) {
+    std::string text = wstring_to_utf8(wtext);
+    size_t pos = 0;
+    bool any = false;
+
+    while ((pos = text.find_first_not_of(" \t\r\n", pos)) != std::string::npos) {
+        if (text.compare(pos, PREFIX.size(), PREFIX) != 0) return false;
+
+        size_t end = text.find_first_of(" \t\r\n", pos);
+        if (end == std::string::npos) end = text.size();
+
+        std::vector<unsigned char> data = base64_decode(text.substr(pos + PREFIX.size(), end - pos - PREFIX.size()));
+        bool key = data.size() == crypto_box_PUBLICKEYBYTES;
+        bool message = data.size() > crypto_box_PUBLICKEYBYTES + crypto_box_NONCEBYTES + crypto_box_MACBYTES;
+        if (!key && !message) return false;
+
+        any = true;
+        pos = end;
+    }
+    return any;
+}
+
+void set_own_clipboard(const std::wstring& text) {
+    set_clipboard_text(text);
+    own_clipboard_change = GetClipboardSequenceNumber();
+}
+
+// Replaces the text in the focused box with its encrypted form and presses Enter. Enter is
+// pressed only after reading the box back and finding exactly the encrypted text in it.
+EnterResult encrypt_and_send(HWND app, const std::string& peer) {
+    auto wait_until = [](DWORD timeout, auto condition) {
+        ULONGLONG end = GetTickCount64() + timeout;
+        while (true) {
+            if (condition()) return true;
+            if (GetTickCount64() >= end) return false;
+            Sleep(15);
+        }
+    };
+
+    if (!wait_until(1000, [] { return GetAsyncKeyState(VK_RETURN) >= 0; })) return EnterResult::Busy;
+
+    ComPtr<IUIAutomation> uia;
+    ComPtr<IUIAutomationElement> box;
+    ComPtr<IUIAutomationTextPattern> pattern;
+    RECT rect;
+    if (!create_automation(uia) || !get_text_box(uia.Get(), box, pattern, rect)) return EnterResult::Unreadable;
+
+    // never type into anything but the box we started with
+    auto still_there = [&] {
+        ComPtr<IUIAutomationElement> focused;
+        BOOL same = FALSE;
+        return GetForegroundWindow() == app &&
+            SUCCEEDED(uia->GetFocusedElement(&focused)) && focused &&
+            SUCCEEDED(uia->CompareElements(box.Get(), focused.Get(), &same)) && same &&
+            GetForegroundWindow() == app;
+    };
+
+    auto read_box = [&](std::wstring& text) {
+        ComPtr<IUIAutomationTextRange> range;
+        if (FAILED(pattern->get_DocumentRange(&range)) || !range) return false;
+        text = range_text(range.Get());
+        return true;
+    };
+
+    auto read_selection = [&] {
+        std::wstring text;
+        ComPtr<IUIAutomationTextRangeArray> ranges;
+        int count = 0;
+        if (FAILED(pattern->GetSelection(&ranges)) || !ranges) return text;
+
+        ranges->get_Length(&count);
+        for (int i = 0; i < count; i++) {
+            ComPtr<IUIAutomationTextRange> range;
+            if (SUCCEEDED(ranges->GetElement(i, &range))) text += range_text(range.Get());
+        }
+        return text;
+    };
+
+    // Give the key back to the app, then press it if the box still has exactly this in it
+    auto send = [&](const std::wstring& expected) {
+        if (!SendMessage(main_hwnd, WM_TYST_RELEASE_ENTER, 0, 0)) return EnterResult::Busy;
+        if (!still_there()) return EnterResult::Changed;
+
+        std::wstring now;
+        if (!read_box(now) || without_spaces(now) != expected) return EnterResult::NotConfirmed;
+        press_key(VK_RETURN, false);
+        Sleep(100);
+        return EnterResult::Sent;
+    };
+
+    std::wstring content;
+    if (!still_there()) return EnterResult::Changed;
+    if (!read_box(content)) return EnterResult::Unreadable;
+
+    if (without_spaces(content).empty() || is_only_encrypted(content)) return send(without_spaces(content));
+    if (content.find(to_wstring(PREFIX)) != std::wstring::npos) return EnterResult::Mixed;
+    if (content.find(EMBEDDED_OBJECT) != std::wstring::npos) return EnterResult::Unreadable;
+
+    // what is selected is what pasting will replace, so that is what gets encrypted
+    press_key('A', true);
+
+    std::wstring text;
+    if (!wait_until(600, [&] {
+        std::wstring now;
+        text = read_selection();
+        return read_box(now) && !without_spaces(text).empty() && without_spaces(text) == without_spaces(now);
+    })) return EnterResult::Unreadable;
+
+    for (wchar_t& c : text) if (c == 0xA0) c = L' ';
+
+    std::wstring encrypted = to_wstring(encrypt_for(peer, wstring_to_utf8(text)));
+    if (encrypted.empty()) return EnterResult::Unreadable;
+
+    std::wstring previous = get_clipboard_text();
+    set_own_clipboard(encrypted);
+
+    // another program may have taken or changed the clipboard
+    bool ready = get_clipboard_text() == encrypted;
+    if (!ready || !still_there()) {
+        if (!previous.empty()) set_own_clipboard(previous);
+        return ready ? EnterResult::Changed : EnterResult::Busy;
+    }
+
+    press_key('V', true);
+
+    // It has to stay that way for a moment: the app may still be changing the text, or the
+    // user may still be typing
+    ULONGLONG correct_since = 0;
+    bool confirmed = wait_until(1500, [&] {
+        std::wstring now;
+        if (!read_box(now) || without_spaces(now) != encrypted) {
+            correct_since = 0;
+            return false;
+        }
+        if (!correct_since) correct_since = GetTickCount64();
+        return GetTickCount64() - correct_since >= 200;
+    });
+
+    EnterResult result = confirmed ? send(encrypted) : EnterResult::NotConfirmed;
+
+    if (result == EnterResult::NotConfirmed) set_own_clipboard(text); // so nothing typed gets lost
+    else if (!previous.empty()) set_own_clipboard(previous);
+    return result;
+}
+
+void enter_thread_main(HWND app, std::string peer) {
+    EnterResult result = EnterResult::Unreadable;
+
+    if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+        result = encrypt_and_send(app, peer);
+        CoUninitialize();
+    }
+    PostMessage(main_hwnd, WM_TYST_ENTER_DONE, (WPARAM)result, 0);
+}
+
+// Encrypt on Enter: the part that decides (UI thread)
+
+HWND enter_badge = nullptr;
+
+// Shows above the text box what Enter will do. Nothing there means Enter is not encrypted.
+void show_enter_badge(const ComposeBox& box, const std::wstring& text, bool warning) {
+    auto old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    if (!enter_badge) {
+        enter_badge = CreateWindowEx(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            LABEL_CLASS, L"", WS_POPUP, 0, 0, 1, 1,
+            nullptr, nullptr, GetModuleHandle(NULL), nullptr
+        );
+        SetWindowDisplayAffinity(enter_badge, WDA_EXCLUDEFROMCAPTURE);
+    }
+
+    UINT dpi = GetDpiForWindow(box.app);
+    int width = text_size(create_text(text, MulDiv(16, dpi, 96), 10000, false).Get()).cx + 2 * (LABEL_GROW_X + 2) + 2;
+
+    int height = MulDiv(26, dpi, 96);
+    int gap = MulDiv(8, dpi, 96);
+
+    ScreenLabel badge;
+    badge.text = text;
+    badge.back = RGB(28, 28, 30);
+    badge.color = warning ? RGB(255, 95, 95) : RGB(0, 220, 130);
+    badge.rect = { box.rect.right - width, box.rect.top - gap - height, box.rect.right, box.rect.top - gap };
+
+    SetWindowPos(enter_badge, HWND_TOPMOST, badge.rect.left, badge.rect.top, width, height, SWP_NOACTIVATE);
+    render_label(enter_badge, badge);
+    ShowWindow(enter_badge, SW_SHOWNOACTIVATE);
+
+    SetThreadDpiAwarenessContext(old_dpi);
+}
+
+// True if a message Tyst can open starts above the box. Chats have the box at the bottom, so
+// this leaves out search boxes at the top.
+bool is_below_message(const ComposeBox& box) {
+    std::vector<ScreenHit> hits;
+    {
+        std::lock_guard<std::mutex> lock(screen_mutex);
+        hits = screen_hits;
+    }
+
+    for (auto& hit : hits) {
+        if (hit.app == box.app && hit.rect.top < box.rect.top && get_screen_text(hit.text).opened)
+            return true;
+    }
+    return false;
+}
+
+void release_enter() {
+    if (enter_claimed) UnregisterHotKey(main_hwnd, ENTER_HOTKEY_ID);
+    enter_claimed = false;
+}
+
+void update_enter_key() {
+    if (enter_sending) return; // keep it claimed until the message is out
+
+    ComposeBox box;
+    if (enter_mode) {
+        std::lock_guard<std::mutex> lock(screen_mutex);
+        box = screen_compose;
+    }
+
+    if (box.app && !is_below_message(box)) box = {};
+
+    bool others = false;
+    enter_peer = box.app ? find_screen_peer(box.app, others, true) : "";
+    enter_app = box.app;
+
+    if (enter_peer.empty() || enter_peer == declined_peer_key) {
+        release_enter();
+        if (enter_badge) ShowWindow(enter_badge, SW_HIDE);
+        return;
+    }
+
+    if (!enter_claimed)
+        enter_claimed = RegisterHotKey(main_hwnd, ENTER_HOTKEY_ID, MOD_NOREPEAT, VK_RETURN) != 0;
+
+    std::wstring name = peer_display_name(enter_peer);
+    bool selected = has_target && enter_peer == active_peer_key;
+
+    if (!enter_claimed) show_enter_badge(box, L"Enter is NOT encrypted", true);
+    else if (selected) show_enter_badge(box, L"Enter encrypts to " + name, false);
+    else show_enter_badge(box, L"Enter asks about " + name, false);
+}
+
+void show_enter_problem(EnterResult result) {
+    std::wstring reason;
+
+    switch (result) {
+    case EnterResult::Busy: reason = L"The keyboard or clipboard was busy."; break;
+    case EnterResult::Changed: reason = L"The text box or window changed."; break;
+    case EnterResult::Mixed: reason = L"The box has both encrypted and normal text."; break;
+    case EnterResult::NotConfirmed:
+        reason = L"The encrypted text did not end up in the box as expected. What you wrote is on the clipboard, not encrypted.";
+        break;
+    default: reason = L"Tyst could not read everything in the box, for example an image."; break;
+    }
+
+    overlay_segments = { { L"Not sent.", true }, { reason, false } };
+    show_overlay();
+}
+
+void on_enter_pressed() {
+    // a message is going out or a question is open
+    if (enter_sending || !suggested_peer_key.empty() || !pending_peer_key.empty()) return;
+
+    // another window came to the front just now: the key belongs to that one
+    if (GetForegroundWindow() != enter_app) {
+        release_enter();
+        press_key(VK_RETURN, false);
+        SetTimer(main_hwnd, ENTER_TIMER_ID, 100, NULL);
+        return;
+    }
+
+    if (!has_target || enter_peer != active_peer_key) {
+        bool others = false;
+        find_screen_peer(enter_app, others);
+
+        suggested_peer_key = enter_peer;
+        suggested_text.clear();
+        suggested_app = enter_app;
+        suggested_others = others;
+        if (!PostMessage(main_hwnd, WM_TYST_SUGGEST_PEER, 0, 0)) suggested_peer_key.clear();
+        return;
+    }
+
+    enter_sending = true;
+    if (enter_thread.joinable()) enter_thread.join();
+    enter_thread = std::thread(enter_thread_main, enter_app, enter_peer);
+}
+
 void toggle_screen_mode() {
     declined_peer_key.clear();
+    if (screen_mode) enter_mode = false; // can't work without it
 
     {
         std::lock_guard<std::mutex> lock(screen_mutex);
@@ -2307,6 +2747,15 @@ void toggle_screen_mode() {
     screen_mode = !screen_mode;
     SetEvent(screen_wake);
     update_screen_labels();
+    update_enter_key();
+}
+
+void toggle_enter_mode() {
+    enter_mode = !enter_mode;
+    declined_peer_key.clear();
+
+    if (enter_mode && !screen_mode) toggle_screen_mode();
+    update_enter_key();
 }
 
 #pragma endregion
@@ -2338,6 +2787,34 @@ LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 // Window rendering
 
+// Shortens the name if there is too little room, never the code: that is what tells contacts apart
+void draw_contact(HDC hdc, RECT rect, const std::wstring& name, const std::wstring& code,
+    COLORREF name_color, COLORREF code_color) {
+
+    const int gap = 8;
+    ComPtr<IDWriteTextLayout> name_text = create_text(name, 16, 10000, false);
+    ComPtr<IDWriteTextLayout> code_text = create_text(code, 16, 10000, false);
+    if (!name_text || !code_text) return;
+
+    int room = rect.right - rect.left - gap - text_size(code_text.Get()).cx;
+    int name_width = text_size(name_text.Get()).cx;
+
+    if (name_width > room) {
+        name_width = max(room, 0);
+
+        DWRITE_TRIMMING trimming = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        ComPtr<IDWriteInlineObject> dots;
+        text_system().write->CreateEllipsisTrimmingSign(name_text.Get(), &dots);
+        name_text->SetMaxWidth((float)name_width);
+        name_text->SetTrimming(&trimming, dots.Get());
+    }
+
+    draw_on(hdc, rect, [&](ID2D1RenderTarget* target) {
+        draw_text(target, name_text.Get(), (float)rect.left, (float)rect.top, name_color);
+        draw_text(target, code_text.Get(), (float)(rect.left + name_width + gap), (float)rect.top, code_color);
+    });
+}
+
 void drag_slider(HWND hwnd, int x) {
     int width = slider_rect.right - slider_rect.left;
     set_box_opacity((x - slider_rect.left) * 100 / width);
@@ -2349,17 +2826,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_PAINT: {
         // Create font
-        HFONT font = CreateFontW(
-            16, 0, 0, 0,
-            FW_NORMAL,
-            FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE,
-            L"Segoe UI Symbol"
-        );
+        HFONT font = create_app_font(16);
 
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -2421,19 +2888,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         SetTextColor(hdc, RGB(180, 180, 180));
-        std::wstring contact_text;
+        RECT contact_rect = { 50, 75, 250, 95 };
 
         if (has_target) {
-            contact_text = L"→ " + peer_display_name(active_peer_key);
+            auto it = known_peers.find(active_peer_key);
+            std::wstring name = it == known_peers.end() || it->second.nickname.empty()
+                ? L"Unnamed" : it->second.nickname;
+            std::wstring code = L"[" + fingerprint_from_key((const unsigned char*)active_peer_key.data()) + L"]";
+
+            draw_contact(hdc, contact_rect, L"→ " + name, code, RGB(180, 180, 180), RGB(180, 180, 180));
         }
         else {
-            contact_text = L"→ No contact selected.";
+            DrawTextW(hdc, L"→ No contact selected.", -1, &contact_rect, DT_SINGLELINE | DT_NOPREFIX);
         }
-
-
-        RECT contact_rect = { 50, 75, 250, 95 };
-        DrawTextW(hdc, contact_text.c_str(), -1, &contact_rect,
-            DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
         // border
         int padding = 2;
@@ -2553,6 +3020,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         SelectObject(hdc, old_knob);
         DeleteObject(knob);
 
+        // encrypt on Enter switch
+        SetTextColor(hdc, RGB(180, 180, 180));
+        DrawTextW(hdc, L"Encrypt on Enter", -1, &enter_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, enter_mode ? RGB(0, 200, 120) : RGB(160, 160, 160));
+        DrawTextW(hdc, enter_mode ? L"on" : L"off", -1, &enter_rect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
         // btn text
         SetTextColor(hdc, RGB(220, 220, 255));
 
@@ -2590,36 +3063,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
                 std::wstring fp_text = L"[" + fp + L"]";
 
-                // name (selected= highlighted)
-                if (key == active_peer_key) {
-                    SetTextColor(hdc, RGB(0, 200, 120)); // green
-                }
-                else {
-                    SetTextColor(hdc, RGB(255, 255, 255)); // normal
-                }
+                // selected = highlighted
+                COLORREF name_color = key == active_peer_key ? RGB(0, 200, 120) : RGB(255, 255, 255);
 
-                TextOutW(
-                    hdc,
-                    x_start,
-                    y,
-                    name.c_str(),
-                    (int)name.length()
-                );
-
-                // measure name width so ID sits next to it cleanly
-                SIZE size;
-                GetTextExtentPoint32W(hdc, name.c_str(), (int)name.length(), &size);
-
-                // id
-                SetTextColor(hdc, RGB(160, 100, 255));
-
-                TextOutW(
-                    hdc,
-                    x_start + size.cx + 8,
-                    y,
-                    fp_text.c_str(),
-                    (int)fp_text.length()
-                );
+                RECT row = { x_start, y, x_start + sidebar_width - 30, y + 20 };
+                draw_contact(hdc, row, name, fp_text, name_color, RGB(160, 100, 255));
 
                 // underline
                 HPEN pen = CreatePen(PS_SOLID, 1, RGB(50, 50, 60));
@@ -2826,6 +3274,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_TIMER:
     {
+        if (wParam == ENTER_TIMER_ID) {
+            KillTimer(hwnd, ENTER_TIMER_ID);
+            update_enter_key();
+            return 0;
+        }
+
         if (wParam == LABEL_SCROLL_TIMER_ID) {
             KillTimer(hwnd, LABEL_SCROLL_TIMER_ID);
             set_labels_click_through(false);
@@ -2869,6 +3323,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             SetCapture(hwnd);
             slider_dragging = true;
             drag_slider(hwnd, pt.x);
+            return 0;
+        }
+
+        if (PtInRect(&enter_rect, pt)) {
+            toggle_enter_mode();
+            InvalidateRect(hwnd, NULL, TRUE);
             return 0;
         }
 
@@ -3033,17 +3493,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                     SetWindowLong(active_edit, GWL_STYLE,
                         GetWindowLong(active_edit, GWL_STYLE) & ~WS_BORDER);
 
-                    HFONT font = CreateFontW(
-                        16, 0, 0, 0,
-                        FW_NORMAL,
-                        FALSE, FALSE, FALSE,
-                        DEFAULT_CHARSET,
-                        OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY,
-                        DEFAULT_PITCH | FF_DONTCARE,
-                        L"Segoe UI"
-                    );
+                    HFONT font = create_app_font(16);
 
                     SendMessage(active_edit, WM_SETFONT, (WPARAM)font, TRUE);
 
@@ -3076,7 +3526,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return TRUE;
         }
 
-        if (PtInRect(&screen_rect, pt) || PtInRect(&slider_rect, pt)) {
+        if (PtInRect(&screen_rect, pt) || PtInRect(&slider_rect, pt) || PtInRect(&enter_rect, pt)) {
             SetCursor(LoadCursor(nullptr, IDC_HAND));
             return TRUE;
         }
@@ -3134,6 +3584,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_TYST_SCREEN:
         update_screen_labels();
+        update_enter_key();
+        return 0;
+
+    case WM_HOTKEY:
+        if (wParam == ENTER_HOTKEY_ID) on_enter_pressed();
+        return 0;
+
+    case WM_TYST_RELEASE_ENTER:
+        release_enter();
+        return 1;
+
+    case WM_TYST_ENTER_DONE:
+        enter_sending = false;
+        update_enter_key();
+        if ((EnterResult)wParam != EnterResult::Sent) show_enter_problem((EnterResult)wParam);
         return 0;
 
     case WM_TYST_SUGGEST_PEER: {
@@ -3144,7 +3609,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         suggested_text.clear();
 
         // only replace it if it is still what's on the clipboard
-        if (accepted && wstring_to_utf8(get_clipboard_text()) == text) {
+        if (accepted && !text.empty() && wstring_to_utf8(get_clipboard_text()) == text) {
             internal_change = true;
             set_clipboard_text(utf8_to_wstring(encrypt_message(text)));
         }
@@ -3152,7 +3617,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         // back to the chat, ready to paste
         if (IsWindow(suggested_app)) SetForegroundWindow(suggested_app);
 
-        if (!accepted) show_not_encrypted();
+        update_enter_key();
+
+        if (!accepted && text.empty()) {
+            overlay_segments = {
+                { L"Nothing was sent. Enter is not encrypted in this chat now.", true },
+                { L"Pick a contact in Tyst to turn it on again.", false }
+            };
+            show_overlay();
+        }
+        else if (!accepted) {
+            show_not_encrypted();
+        }
         return 0;
     }
 
@@ -3184,6 +3660,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             internal_change = false;
             return 0;
         }
+
+        // changes made while sending with Enter
+        if (enter_sending || GetClipboardSequenceNumber() <= own_clipboard_change) return 0;
 
         if (!g_enabled) return 0;
 
@@ -3423,6 +3902,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     screen_thread_running = false;
     SetEvent(screen_wake);
     screen_thread.join();
+    if (enter_thread.joinable()) enter_thread.join();
 
     return 0;
 }
