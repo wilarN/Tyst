@@ -9,15 +9,18 @@
 #include <CommCtrl.h>
 #include <UIAutomation.h>
 #include <wrl/client.h>
+#include <dwmapi.h>
 #include <thread>
 #include <atomic>
 #include <mutex>
 #include <cmath>
+#include <algorithm>
 #include "resource.h"
 
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "Comctl32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "oleaut32.lib")
 
 #pragma region vars
@@ -1244,6 +1247,10 @@ struct ScreenLabel {
     RECT window{};
     std::wstring text;
     COLORREF color = 0;
+
+    // Where the label is drawn relative to rect. Glides to zero.
+    double offset_x = 0, offset_y = 0;
+    double speed_x = 0, speed_y = 0; // pixels per second
 };
 
 const wchar_t LABEL_CLASS[] = L"TystLabel";
@@ -1252,6 +1259,14 @@ const wchar_t LABEL_CLASS[] = L"TystLabel";
 const int LABEL_GROW_X = 5;
 const int LABEL_GROW_Y = 3;
 const int LABEL_RADIUS = 9;
+
+// How fast labels glide to a new position. Browsers report positions only about twice a
+// second while scrolling, so a glide takes nearly that long to look like one movement.
+const double LABEL_GLIDE = 8.0;
+const UINT_PTR LABEL_TIMER_ID = 3;
+
+bool labels_gliding = false;
+ULONGLONG label_step_time = 0; // microseconds
 
 std::vector<HWND> label_windows;            // reused between updates
 std::map<HWND, ScreenLabel> screen_labels;  // what each visible label shows
@@ -1437,6 +1452,85 @@ void render_label(HWND hwnd, const ScreenLabel& label) {
     DeleteObject(bitmap);
 }
 
+ULONGLONG now_us() {
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceCounter(&count);
+    QueryPerformanceFrequency(&frequency);
+    return (ULONGLONG)((double)count.QuadPart * 1000000.0 / (double)frequency.QuadPart);
+}
+
+// Puts the window where the label currently is, cut off at the edge of the app's window
+void place_label(HWND hwnd, const ScreenLabel& label) {
+    RECT r = label.rect;
+    OffsetRect(&r, (int)std::lround(label.offset_x), (int)std::lround(label.offset_y));
+
+    RECT visible;
+    IntersectRect(&visible, &r, &label.window);
+    if (!IsRectEmpty(&visible)) OffsetRect(&visible, -r.left, -r.top);
+
+    RECT current{};
+    if (GetWindowRgnBox(hwnd, &current) == ERROR || !EqualRect(&current, &visible))
+        SetWindowRgn(hwnd, CreateRectRgnIndirect(&visible), TRUE);
+
+    SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+        SWP_NOACTIVATE);
+}
+
+// One axis of a critically damped spring: speeds up and slows down softly, without bouncing,
+// and keeps its speed when the target moves mid-glide
+void glide(double& offset, double& speed, double seconds) {
+    double decay = std::exp(-LABEL_GLIDE * seconds);
+    double step = (speed + LABEL_GLIDE * offset) * seconds;
+
+    offset = (offset + step) * decay;
+    speed = (speed - LABEL_GLIDE * step) * decay;
+
+    if (std::abs(offset) < 0.5 && std::abs(speed) < 5) offset = speed = 0;
+}
+
+void start_label_glide() {
+    if (labels_gliding) return;
+
+    labels_gliding = true;
+    label_step_time = now_us();
+
+    // The main loop steps once per screen frame. The timer covers prompts and window drags,
+    // where Windows runs its own loop.
+    SetTimer(main_hwnd, LABEL_TIMER_ID, 15, NULL);
+}
+
+void step_labels(double seconds) {
+    auto old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    bool moving = false;
+
+    for (auto& [hwnd, label] : screen_labels) {
+        if (!label.offset_x && !label.offset_y && !label.speed_x && !label.speed_y) continue;
+
+        glide(label.offset_x, label.speed_x, seconds);
+        glide(label.offset_y, label.speed_y, seconds);
+        place_label(hwnd, label);
+
+        if (label.offset_x || label.offset_y || label.speed_x || label.speed_y) moving = true;
+    }
+
+    if (!moving) {
+        labels_gliding = false;
+        KillTimer(main_hwnd, LABEL_TIMER_ID);
+    }
+
+    SetThreadDpiAwarenessContext(old_dpi);
+}
+
+void step_label_glide() {
+    if (!labels_gliding) return;
+
+    ULONGLONG now = now_us();
+    double seconds = min((now - label_step_time) / 1000000.0, 0.05);
+    label_step_time = now;
+
+    step_labels(seconds);
+}
+
 void show_screen_labels(const std::vector<ScreenLabel>& labels) {
     // positions from UI Automation are real pixels, so the labels must use them too
     auto old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1470,6 +1564,14 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
     std::vector<HWND> assigned(labels.size(), nullptr);
     std::vector<HWND> available = label_windows;
 
+    // top to bottom, so identical messages keep their order
+    std::sort(available.begin(), available.end(), [](HWND a, HWND b) {
+        auto x = screen_labels.find(a), y = screen_labels.find(b);
+        if (x == screen_labels.end() || y == screen_labels.end())
+            return x != screen_labels.end() && y == screen_labels.end();
+        return x->second.rect.top < y->second.rect.top;
+    });
+
     for (size_t i = 0; i < labels.size(); i++) {
         for (auto it = available.begin(); it != available.end(); ++it) {
             auto shown = screen_labels.find(*it);
@@ -1481,6 +1583,33 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
         }
     }
 
+    // Labels that are already showing glide from where they are now. New ones join the same
+    // movement, so everything scrolls together.
+    ScreenLabel motion;
+
+    auto same_place = [](const ScreenLabel& a, const ScreenLabel& b) {
+        return EqualRect(&a.window, &b.window);
+    };
+
+    for (size_t i = 0; i < labels.size(); i++) {
+        if (!assigned[i]) continue;
+
+        ScreenLabel& shown = screen_labels[assigned[i]];
+        ScreenLabel next = labels[i];
+
+        // when the app's window itself moves, stay attached to it
+        if (same_place(shown, next)) {
+            next.offset_x = shown.offset_x + (shown.rect.left - next.rect.left);
+            next.offset_y = shown.offset_y + (shown.rect.top - next.rect.top);
+            next.speed_x = shown.speed_x;
+            next.speed_y = shown.speed_y;
+
+            if (next.offset_x || next.offset_y) motion = next;
+        }
+
+        shown = next;
+    }
+
     for (size_t i = 0; i < labels.size(); i++) {
         bool redraw = !assigned[i];
 
@@ -1488,27 +1617,25 @@ void show_screen_labels(const std::vector<ScreenLabel>& labels) {
             if (available.empty()) break;
             assigned[i] = available.back();
             available.pop_back();
+
+            ScreenLabel next = labels[i];
+            if (same_place(motion, next)) {
+                next.offset_x = motion.offset_x;
+                next.offset_y = motion.offset_y;
+                next.speed_x = motion.speed_x;
+                next.speed_y = motion.speed_y;
+            }
+            screen_labels[assigned[i]] = next;
         }
 
         HWND hwnd = assigned[i];
-        const ScreenLabel& label = labels[i];
-        const RECT& r = label.rect;
-        screen_labels[hwnd] = label;
+        const ScreenLabel& label = screen_labels[hwnd];
 
-        // cut off whatever sticks out of the app's window
-        RECT visible;
-        IntersectRect(&visible, &r, &label.window);
-        OffsetRect(&visible, -r.left, -r.top);
-
-        RECT current{};
-        if (GetWindowRgnBox(hwnd, &current) == ERROR || !EqualRect(&current, &visible))
-            SetWindowRgn(hwnd, CreateRectRgnIndirect(&visible), TRUE);
-
-        SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-            SWP_NOACTIVATE);
-
+        place_label(hwnd, label);
         if (redraw) render_label(hwnd, label);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        if (label.offset_x || label.offset_y) start_label_glide();
     }
 
     for (HWND hwnd : available) {
@@ -2003,6 +2130,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_TIMER:
     {
+        if (wParam == LABEL_TIMER_ID) {
+            step_label_glide();
+            return 0;
+        }
+
         if (GetTickCount() - copy_feedback_time > 1000) {
             KillTimer(hwnd, 2);
         }
@@ -2546,6 +2678,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     while (GetMessage(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
+
+        // while labels glide, move them once per screen frame
+        while (labels_gliding && !PeekMessage(&msg, nullptr, 0, 0, PM_NOREMOVE)) {
+            DwmFlush();
+            step_label_glide();
+        }
     }
 
     screen_thread_running = false;
